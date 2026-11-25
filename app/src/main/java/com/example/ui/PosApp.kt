@@ -59,11 +59,14 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.animation.core.Animatable
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -127,6 +130,78 @@ fun String.capitalizeWords(): String {
         }
     }
     return String(chars)
+}
+
+@Composable
+fun Modifier.clearOnFocusAndRestoreIfEmpty(
+    currentValue: String,
+    onValueRestoreOrClear: (String) -> Unit,
+    onSavedValueChange: ((String) -> Unit)? = null
+): Modifier {
+    var wasFocused by remember { mutableStateOf(false) }
+    var savedValue by remember { mutableStateOf(currentValue) }
+    val currentValState by rememberUpdatedState(currentValue)
+    val onRestoreOrClearState by rememberUpdatedState(onValueRestoreOrClear)
+    val onSavedChangeState by rememberUpdatedState(onSavedValueChange)
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(currentValue, wasFocused) {
+        if (!wasFocused && currentValue.isNotEmpty()) {
+            savedValue = currentValue
+            onSavedChangeState?.invoke(currentValue)
+        }
+    }
+
+    val triggerClear: () -> Unit = {
+        if (currentValState.isNotEmpty()) {
+            savedValue = currentValState
+            onSavedChangeState?.invoke(currentValState)
+        }
+        onRestoreOrClearState("")
+        coroutineScope.launch {
+            onRestoreOrClearState("")
+            withFrameNanos { }
+            onRestoreOrClearState("")
+        }
+    }
+
+    return this
+        .pointerInput(Unit) {
+            val touchSlop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                var isTap = true
+                var upChange: androidx.compose.ui.input.pointer.PointerInputChange? = null
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if ((change.position - down.position).getDistance() > touchSlop) {
+                        isTap = false
+                    }
+                    if (!change.pressed) {
+                        upChange = change
+                        break
+                    }
+                }
+                if (isTap && upChange != null) {
+                    triggerClear()
+                }
+            }
+        }
+        .onFocusChanged { focusState ->
+            if (focusState.isFocused && !wasFocused) {
+                wasFocused = true
+                triggerClear()
+            } else if (!focusState.isFocused && wasFocused) {
+                wasFocused = false
+                if (currentValState.isBlank() && savedValue.isNotEmpty()) {
+                    onRestoreOrClearState(savedValue)
+                } else if (currentValState.isNotBlank()) {
+                    savedValue = currentValState
+                    onSavedChangeState?.invoke(currentValState)
+                }
+            }
+        }
 }
 
 // Formatter to match 1.000đ requirement
@@ -1929,17 +2004,17 @@ fun ManagementTab(viewModel: MainViewModel) {
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Menu 2: Quản lý hàng tồn
+            // Menu 2: Quản lý khách hàng
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(110.dp)
                     .onGloballyPositioned { coords ->
-                        viewModel.registerOnboardingTarget("manage_inventory_card", coords.boundsInRoot())
+                        viewModel.registerOnboardingTarget("manage_customers_card", coords.boundsInRoot())
                     }
-                    .clickable { viewModel.selectSubScreen(SubScreen.INVENTORY_MANAGEMENT) }
-                    .testTag("manage_inventory_menu"),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    .clickable { viewModel.selectSubScreen(SubScreen.CUSTOMERS_LIST) }
+                    .testTag("manage_customers_menu"),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
                 elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
             ) {
                 Row(
@@ -1949,23 +2024,23 @@ fun ManagementTab(viewModel: MainViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        Icons.Default.Assessment,
+                        Icons.Default.People,
                         contentDescription = null,
                         modifier = Modifier.size(48.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = MaterialTheme.colorScheme.tertiary
                     )
                     Spacer(modifier = Modifier.width(16.dp))
                     Column {
                         Text(
-                            text = "Quản lý hàng tồn".t(),
+                            text = "Quản lý Khách hàng".t(),
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
                         )
                         Text(
-                            text = "Theo dõi lượng tồn kho từng sản phẩm, đơn giá nhập và tổng giá trị tồn kho toàn hệ thống.".t(),
+                            text = "Xem lịch sử mua hàng, chi tiết các hóa đơn và sản phẩm mà khách hàng đã lấy.".t(),
                             fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                            color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f)
                         )
                     }
                 }
@@ -2062,17 +2137,17 @@ fun ManagementTab(viewModel: MainViewModel) {
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Menu 5: Quản lý khách hàng
+            // Menu 5: Quản lý hàng tồn
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(110.dp)
                     .onGloballyPositioned { coords ->
-                        viewModel.registerOnboardingTarget("manage_customers_card", coords.boundsInRoot())
+                        viewModel.registerOnboardingTarget("manage_inventory_card", coords.boundsInRoot())
                     }
-                    .clickable { viewModel.selectSubScreen(SubScreen.CUSTOMERS_LIST) }
-                    .testTag("manage_customers_menu"),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                    .clickable { viewModel.selectSubScreen(SubScreen.INVENTORY_MANAGEMENT) }
+                    .testTag("manage_inventory_menu"),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                 elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
             ) {
                 Row(
@@ -2082,23 +2157,23 @@ fun ManagementTab(viewModel: MainViewModel) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        Icons.Default.People,
+                        Icons.Default.Assessment,
                         contentDescription = null,
                         modifier = Modifier.size(48.dp),
-                        tint = MaterialTheme.colorScheme.tertiary
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(modifier = Modifier.width(16.dp))
                     Column {
                         Text(
-                            text = "Quản lý Khách hàng".t(),
+                            text = "Quản lý hàng tồn".t(),
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "Xem lịch sử mua hàng, chi tiết các hóa đơn và sản phẩm mà khách hàng đã lấy.".t(),
+                            text = "Theo dõi lượng tồn kho từng sản phẩm, đơn giá nhập và tổng giá trị tồn kho toàn hệ thống.".t(),
                             fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
                         )
                     }
                 }
@@ -2270,6 +2345,9 @@ fun ManagementTab(viewModel: MainViewModel) {
         if (showEditMoneySource) {
             var cashInput by remember { mutableStateOf(formatDotsInput(finalTienMat.toLong().toString())) }
             var accountInput by remember { mutableStateOf(formatDotsInput(finalTaiKhoan.toLong().toString())) }
+            var savedCashInput by remember { mutableStateOf(cashInput) }
+            var savedAccountInput by remember { mutableStateOf(accountInput) }
+            val dialogFocusManager = LocalFocusManager.current
 
             AlertDialog(
                 onDismissRequest = { showEditMoneySource = false },
@@ -2285,41 +2363,67 @@ fun ManagementTab(viewModel: MainViewModel) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 8.dp),
+                            .padding(top = 8.dp)
+                            .pointerInput(Unit) {
+                                detectTapGestures(onTap = { dialogFocusManager.clearFocus() })
+                            },
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
+                        val renderedCashInput = cashInput
                         OutlinedTextField(
-                            value = TextFieldValue(text = cashInput, selection = TextRange(cashInput.length)),
+                            value = TextFieldValue(text = renderedCashInput, selection = TextRange(renderedCashInput.length)),
                             onValueChange = { textFieldValue ->
-                                cashInput = formatDotsInput(textFieldValue.text)
+                                if (textFieldValue.text != renderedCashInput) {
+                                    cashInput = formatDotsInput(textFieldValue.text)
+                                }
                             },
                             label = { Text("Tiền mặt (VND)".t()) },
                             keyboardOptions = KeyboardOptions(
                                 keyboardType = KeyboardType.Number
                             ),
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("edit_cash_input")
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("edit_cash_input")
+                                .clearOnFocusAndRestoreIfEmpty(
+                                    currentValue = cashInput,
+                                    onValueRestoreOrClear = { cashInput = it },
+                                    onSavedValueChange = { savedCashInput = it }
+                                )
                         )
 
+                        val renderedAccountInput = accountInput
                         OutlinedTextField(
-                            value = TextFieldValue(text = accountInput, selection = TextRange(accountInput.length)),
+                            value = TextFieldValue(text = renderedAccountInput, selection = TextRange(renderedAccountInput.length)),
                             onValueChange = { textFieldValue ->
-                                accountInput = formatDotsInput(textFieldValue.text)
+                                if (textFieldValue.text != renderedAccountInput) {
+                                    accountInput = formatDotsInput(textFieldValue.text)
+                                }
                             },
                             label = { Text("Tài khoản (VND)".t()) },
                             keyboardOptions = KeyboardOptions(
                                 keyboardType = KeyboardType.Number
                             ),
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("edit_account_input")
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("edit_account_input")
+                                .clearOnFocusAndRestoreIfEmpty(
+                                    currentValue = accountInput,
+                                    onValueRestoreOrClear = { accountInput = it },
+                                    onSavedValueChange = { savedAccountInput = it }
+                                )
                         )
                     }
                 },
                 confirmButton = {
                     Button(
                         onClick = {
-                            val parsedCash = cashInput.replace(".", "").toDoubleOrNull() ?: 0.0
-                            val parsedAccount = accountInput.replace(".", "").toDoubleOrNull() ?: 0.0
+                            dialogFocusManager.clearFocus()
+                            val effectiveCash = cashInput.ifBlank { savedCashInput }
+                            val effectiveAccount = accountInput.ifBlank { savedAccountInput }
+                            val parsedCash = effectiveCash.replace(".", "").toDoubleOrNull() ?: 0.0
+                            val parsedAccount = effectiveAccount.replace(".", "").toDoubleOrNull() ?: 0.0
 
                             val newManualCash = parsedCash - tongTienMat
                             val newManualAccount = parsedAccount - tongTaiKhoan
@@ -3844,11 +3948,18 @@ fun CartItemRow(
     onDelete: () -> Unit,
     onDirectDelete: () -> Unit
 ) {
-    var priceEditor by remember(cartItem.sellPrice) { mutableStateOf(cartItem.sellPrice.toInt().toString()) }
-    var qtyEditor by remember(cartItem.quantity) { mutableStateOf(cartItem.quantity.toString()) }
+    var priceEditor by remember(cartItem.product.id) { mutableStateOf(cartItem.sellPrice.toInt().toString()) }
+    var isPriceFocused by remember { mutableStateOf(false) }
+    var qtyEditor by remember(cartItem.product.id) { mutableStateOf(cartItem.quantity.toString()) }
     var isQtyFocused by remember { mutableStateOf(false) }
 
-    LaunchedEffect(cartItem.quantity) {
+    LaunchedEffect(cartItem.sellPrice, isPriceFocused) {
+        if (!isPriceFocused) {
+            priceEditor = cartItem.sellPrice.toInt().toString()
+        }
+    }
+
+    LaunchedEffect(cartItem.quantity, isQtyFocused) {
         if (!isQtyFocused) {
             qtyEditor = cartItem.quantity.toString()
         }
@@ -4024,6 +4135,9 @@ fun CartItemRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .offset { IntOffset(offsetX.value.roundToInt(), 0) }
+                .pointerInput(Unit) {
+                    detectTapGestures(onTap = { focusManager.clearFocus() })
+                }
                 .testTag("cart_item_${cartItem.product.id}"),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
@@ -4083,15 +4197,18 @@ fun CartItemRow(
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("Đơn giá:".t(), fontSize = 12.sp, modifier = Modifier.padding(end = 4.dp))
+                        val renderedPriceEditor = priceEditor
                         OutlinedTextField(
-                            value = TextFieldValue(text = priceEditor, selection = TextRange(priceEditor.length)),
+                            value = TextFieldValue(text = renderedPriceEditor, selection = TextRange(renderedPriceEditor.length)),
                             onValueChange = { textFieldValue ->
-                                val input = textFieldValue.text
-                                val filtered = input.filter { it.isDigit() }
-                                priceEditor = filtered
-                                val newPrice = filtered.toDoubleOrNull()
-                                if (newPrice != null) {
-                                    onPriceChange(newPrice)
+                                if (textFieldValue.text != renderedPriceEditor) {
+                                    val input = textFieldValue.text
+                                    val filtered = input.filter { it.isDigit() }
+                                    priceEditor = filtered
+                                    val newPrice = filtered.toDoubleOrNull()
+                                    if (newPrice != null) {
+                                        onPriceChange(newPrice)
+                                    }
                                 }
                             },
                             keyboardOptions = KeyboardOptions(
@@ -4114,17 +4231,24 @@ fun CartItemRow(
                                 .height(44.dp)
                                 .testTag("price_input_${cartItem.product.id}")
                                 .onFocusChanged { focusState ->
-                                    if (focusState.isFocused) {
-                                        priceEditor = ""
-                                    } else {
-                                        val parsed = priceEditor.toDoubleOrNull()
-                                        if (parsed == null) {
-                                            priceEditor = cartItem.sellPrice.toInt().toString()
+                                    isPriceFocused = focusState.isFocused
+                                }
+                                .clearOnFocusAndRestoreIfEmpty(
+                                    currentValue = priceEditor,
+                                    onValueRestoreOrClear = { restored ->
+                                        if (restored.isEmpty()) {
+                                            priceEditor = ""
                                         } else {
-                                            priceEditor = parsed.toInt().toString()
+                                            val parsed = restored.toDoubleOrNull()
+                                            if (parsed == null) {
+                                                priceEditor = cartItem.sellPrice.toInt().toString()
+                                            } else {
+                                                priceEditor = parsed.toInt().toString()
+                                                onPriceChange(parsed)
+                                            }
                                         }
                                     }
-                                },
+                                ),
                             textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp)
                         )
                     }
@@ -4172,15 +4296,18 @@ fun CartItemRow(
                                 .padding(horizontal = 6.dp),
                             contentAlignment = Alignment.Center
                         ) {
+                            val renderedQtyEditor = qtyEditor
                             androidx.compose.foundation.text.BasicTextField(
-                                value = TextFieldValue(text = qtyEditor, selection = TextRange(qtyEditor.length)),
+                                value = TextFieldValue(text = renderedQtyEditor, selection = TextRange(renderedQtyEditor.length)),
                                 onValueChange = { textFieldValue ->
-                                    val input = textFieldValue.text
-                                    val filtered = input.filter { it.isDigit() }
-                                    qtyEditor = filtered
-                                    val num = filtered.toIntOrNull()
-                                    if (num != null && num > 0) {
-                                        onQuantityChange(num)
+                                    if (textFieldValue.text != renderedQtyEditor) {
+                                        val input = textFieldValue.text
+                                        val filtered = input.filter { it.isDigit() }
+                                        qtyEditor = filtered
+                                        val num = filtered.toIntOrNull()
+                                        if (num != null && num > 0) {
+                                            onQuantityChange(num)
+                                        }
                                     }
                                 },
                                 keyboardOptions = KeyboardOptions(
@@ -4194,35 +4321,35 @@ fun CartItemRow(
                                 ),
                                 singleLine = true,
                                 decorationBox = { innerTextField ->
-                                    Box(contentAlignment = Alignment.Center) {
-                                        if (qtyEditor.isEmpty()) {
-                                            Text(
-                                                text = cartItem.quantity.toString(),
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Normal,
-                                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
-                                                textAlign = TextAlign.Center
-                                            )
-                                        }
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
                                         innerTextField()
                                     }
                                 },
                                 modifier = Modifier
-                                    .fillMaxWidth()
+                                    .fillMaxSize()
                                     .testTag("qty_input_${cartItem.product.id}")
                                     .onFocusChanged { focusState ->
                                         isQtyFocused = focusState.isFocused
-                                        if (focusState.isFocused) {
-                                            qtyEditor = ""
-                                        } else {
-                                            val num = qtyEditor.toIntOrNull()
-                                            if (num == null || num <= 0) {
-                                                qtyEditor = cartItem.quantity.toString()
+                                    }
+                                    .clearOnFocusAndRestoreIfEmpty(
+                                        currentValue = qtyEditor,
+                                        onValueRestoreOrClear = { restored ->
+                                            if (restored.isEmpty()) {
+                                                qtyEditor = ""
                                             } else {
-                                                qtyEditor = num.toString()
+                                                val num = restored.toIntOrNull()
+                                                if (num == null || num <= 0) {
+                                                    qtyEditor = cartItem.quantity.toString()
+                                                } else {
+                                                    qtyEditor = num.toString()
+                                                    onQuantityChange(num)
+                                                }
                                             }
                                         }
-                                    },
+                                    ),
                                 textStyle = androidx.compose.ui.text.TextStyle(
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Normal,
@@ -4384,6 +4511,7 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
     val cart by viewModel.cart.collectAsStateWithLifecycle()
     val products by viewModel.products.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     var showRefundConfirm by remember { mutableStateOf(false) }
     var showTurnOffDebtConfirm by remember { mutableStateOf(false) }
     var itemToEdit by remember { mutableStateOf<InvoiceItem?>(null) }
@@ -4493,6 +4621,7 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
                                 }
                             },
                             onTap = {
+                                focusManager.clearFocus()
                                 if (swipedItemId != null) {
                                     swipedItemId = null
                                 }
@@ -4513,6 +4642,7 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
                                     }
                                 },
                                 onTap = {
+                                    focusManager.clearFocus()
                                     if (swipedItemId != null) {
                                         swipedItemId = null
                                     }
@@ -5039,7 +5169,9 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
                                 onValueChange = { input ->
                                     if (input.isEmpty() || input.all { it.isDigit() }) {
                                         costAmountStr = input
-                                        viewModel.updateInvoiceMetadata(invoiceId = invoice.id, costAmount = input)
+                                        if (input.isNotEmpty()) {
+                                            viewModel.updateInvoiceMetadata(invoiceId = invoice.id, costAmount = input)
+                                        }
                                     }
                                 },
                                 label = { Text("Số tiền chi phí phát sinh".t()) },
@@ -5051,7 +5183,16 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
                                 visualTransformation = ThousandsSeparatorVisualTransformation(),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("additional_cost_input"),
+                                    .testTag("additional_cost_input")
+                                    .clearOnFocusAndRestoreIfEmpty(
+                                        currentValue = costAmountStr,
+                                        onValueRestoreOrClear = { restored ->
+                                            costAmountStr = restored
+                                            if (restored.isNotEmpty()) {
+                                                viewModel.updateInvoiceMetadata(invoiceId = invoice.id, costAmount = restored)
+                                            }
+                                        }
+                                    ),
                                 singleLine = true
                             )
                         }
@@ -5147,7 +5288,9 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
                     mutableStateOf(formatter.format(initialPrice))
                 }
                 var quantityInput by remember { mutableStateOf(currentItem.quantity.toString()) }
-                var isQuantityFirstFocus by remember { mutableStateOf(true) }
+                var savedPriceInput by remember { mutableStateOf(priceInput) }
+                var savedQuantityInput by remember { mutableStateOf(quantityInput) }
+                val editItemFocusManager = LocalFocusManager.current
 
                 AlertDialog(
                     onDismissRequest = { itemToEdit = null },
@@ -5155,7 +5298,11 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
                     text = {
                         Column(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pointerInput(Unit) {
+                                    detectTapGestures(onTap = { editItemFocusManager.clearFocus() })
+                                }
                         ) {
                             Text(currentItem.productName, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                             
@@ -5179,51 +5326,59 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
                                 )
                             }
 
+                            val renderedPriceInput = priceInput
                             OutlinedTextField(
-                                value = TextFieldValue(text = priceInput, selection = TextRange(priceInput.length)),
+                                value = TextFieldValue(text = renderedPriceInput, selection = TextRange(renderedPriceInput.length)),
                                 onValueChange = { textFieldValue ->
-                                    val input = textFieldValue.text
-                                    val clean = input.replace(".", "").filter { it.isDigit() }
-                                    val formatted = if (clean.isEmpty()) "" else {
-                                        val value = clean.toLongOrNull() ?: 0L
-                                        val symbols = DecimalFormatSymbols(Locale("vi", "VN")).apply {
-                                            groupingSeparator = '.'
+                                    if (textFieldValue.text != renderedPriceInput) {
+                                        val input = textFieldValue.text
+                                        val clean = input.replace(".", "").filter { it.isDigit() }
+                                        val formatted = if (clean.isEmpty()) "" else {
+                                            val value = clean.toLongOrNull() ?: 0L
+                                            val symbols = DecimalFormatSymbols(Locale("vi", "VN")).apply {
+                                                groupingSeparator = '.'
+                                            }
+                                            val formatter = DecimalFormat("#,###", symbols)
+                                            formatter.format(value)
                                         }
-                                        val formatter = DecimalFormat("#,###", symbols)
-                                        formatter.format(value)
+                                        priceInput = formatted
                                     }
-                                    priceInput = formatted
                                 },
                                 label = { Text("Giá bán".t()) },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.fillMaxWidth().testTag("edit_item_price_input")
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("edit_item_price_input")
+                                    .clearOnFocusAndRestoreIfEmpty(
+                                        currentValue = priceInput,
+                                        onValueRestoreOrClear = { priceInput = it },
+                                        onSavedValueChange = { savedPriceInput = it }
+                                    )
                             )
 
                             OutlinedTextField(
                                 value = quantityInput,
-                                onValueChange = { quantityInput = it },
+                                onValueChange = { quantityInput = it.filter { ch -> ch.isDigit() } },
                                 label = { Text("Số lượng".t()) },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("edit_item_quantity_input")
-                                    .onFocusChanged { focusState ->
-                                        if (focusState.isFocused && isQuantityFirstFocus) {
-                                            quantityInput = ""
-                                            isQuantityFirstFocus = false
-                                        } else if (!focusState.isFocused) {
-                                            isQuantityFirstFocus = true
-                                        }
-                                    }
+                                    .clearOnFocusAndRestoreIfEmpty(
+                                        currentValue = quantityInput,
+                                        onValueRestoreOrClear = { quantityInput = it },
+                                        onSavedValueChange = { savedQuantityInput = it }
+                                    )
                             )
                         }
                     },
                     confirmButton = {
                         Button(
                             onClick = {
-                                val cleanPrice = priceInput.replace(".", "")
+                                editItemFocusManager.clearFocus()
+                                val cleanPrice = priceInput.ifBlank { savedPriceInput }.replace(".", "")
                                 val newPrice = cleanPrice.toDoubleOrNull() ?: currentItem.sellPrice
-                                var newQty = quantityInput.toIntOrNull() ?: 0
+                                var newQty = quantityInput.ifBlank { savedQuantityInput }.toIntOrNull() ?: 0
                                 if (newQty <= 0) {
                                     ToastUtils.show(context, "Số lượng phải lớn hơn 0!".t())
                                 } else {
@@ -5724,6 +5879,9 @@ fun CreateProductScreen(viewModel: MainViewModel) {
     var sellPriceVal by remember { mutableStateOf("") }
     var trackInventoryVal by remember { mutableStateOf(true) }
     var stockQuantityVal by remember { mutableStateOf("0") }
+    var savedImportPriceVal by remember { mutableStateOf("") }
+    var savedSellPriceVal by remember { mutableStateOf("") }
+    var savedStockQuantityVal by remember { mutableStateOf("0") }
     var imageUriVal by remember { mutableStateOf<String?>(null) }
     var rawSelectedUri by remember { mutableStateOf<Uri?>(null) }
 
@@ -5754,12 +5912,13 @@ fun CreateProductScreen(viewModel: MainViewModel) {
                 actions = {
                     TextButton(
                         onClick = {
+                            focusManager.clearFocus()
                             if (nameVal.isBlank()) {
                                 Toast.makeText(context, "Vui lòng nhập tên mặt hàng".t(), Toast.LENGTH_SHORT).show()
                             } else {
-                                val cost = importPriceVal.toDoubleOrNull() ?: 0.0
-                                val sell = sellPriceVal.toDoubleOrNull() ?: 0.0
-                                val stock = stockQuantityVal.toIntOrNull() ?: 0
+                                val cost = importPriceVal.ifBlank { savedImportPriceVal }.toDoubleOrNull() ?: 0.0
+                                val sell = sellPriceVal.ifBlank { savedSellPriceVal }.toDoubleOrNull() ?: 0.0
+                                val stock = stockQuantityVal.ifBlank { savedStockQuantityVal }.toIntOrNull() ?: 0
                                 val catName = if (categoryInputText.isBlank()) "Không danh mục" else categoryInputText
 
                                 viewModel.saveProduct(
@@ -5861,9 +6020,14 @@ fun CreateProductScreen(viewModel: MainViewModel) {
 
             // 'Giá nhập' (Number)
             item {
+                val renderedImportPriceVal = importPriceVal
                 TextField(
-                    value = TextFieldValue(text = importPriceVal, selection = TextRange(importPriceVal.length)),
-                    onValueChange = { textFieldValue -> importPriceVal = textFieldValue.text.filter { ch -> ch.isDigit() } },
+                    value = TextFieldValue(text = renderedImportPriceVal, selection = TextRange(renderedImportPriceVal.length)),
+                    onValueChange = { textFieldValue ->
+                        if (textFieldValue.text != renderedImportPriceVal) {
+                            importPriceVal = textFieldValue.text.filter { ch -> ch.isDigit() }
+                        }
+                    },
                     label = { Text("Giá nhập".t()) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     visualTransformation = ThousandsSeparatorVisualTransformation(),
@@ -5874,15 +6038,25 @@ fun CreateProductScreen(viewModel: MainViewModel) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("input_product_import_price")
+                        .clearOnFocusAndRestoreIfEmpty(
+                            currentValue = importPriceVal,
+                            onValueRestoreOrClear = { importPriceVal = it },
+                            onSavedValueChange = { savedImportPriceVal = it }
+                        )
                 )
             }
 
             // 'Giá bán' (Number, có dòng chữ chú thích nhỏ bên dưới)
             item {
                 Column {
+                    val renderedSellPriceVal = sellPriceVal
                     TextField(
-                        value = TextFieldValue(text = sellPriceVal, selection = TextRange(sellPriceVal.length)),
-                        onValueChange = { textFieldValue -> sellPriceVal = textFieldValue.text.filter { ch -> ch.isDigit() } },
+                        value = TextFieldValue(text = renderedSellPriceVal, selection = TextRange(renderedSellPriceVal.length)),
+                        onValueChange = { textFieldValue ->
+                            if (textFieldValue.text != renderedSellPriceVal) {
+                                sellPriceVal = textFieldValue.text.filter { ch -> ch.isDigit() }
+                            }
+                        },
                         label = { Text("Giá bán".t()) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         visualTransformation = ThousandsSeparatorVisualTransformation(),
@@ -5893,6 +6067,11 @@ fun CreateProductScreen(viewModel: MainViewModel) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("input_product_sell_price")
+                            .clearOnFocusAndRestoreIfEmpty(
+                                currentValue = sellPriceVal,
+                                onValueRestoreOrClear = { sellPriceVal = it },
+                                onSavedValueChange = { savedSellPriceVal = it }
+                            )
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
@@ -5946,6 +6125,11 @@ fun CreateProductScreen(viewModel: MainViewModel) {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("input_product_stock")
+                                .clearOnFocusAndRestoreIfEmpty(
+                                    currentValue = stockQuantityVal,
+                                    onValueRestoreOrClear = { stockQuantityVal = it },
+                                    onSavedValueChange = { savedStockQuantityVal = it }
+                                )
                         )
                     }
                 }
@@ -6056,6 +6240,9 @@ fun EditProductScreen(viewModel: MainViewModel) {
     var sellPriceVal by remember(productToEdit) { mutableStateOf(productToEdit?.sellPrice?.toInt()?.toString() ?: "0") }
     var trackInventoryVal by remember(productToEdit) { mutableStateOf(productToEdit?.trackInventory ?: true) }
     var stockQuantityVal by remember(productToEdit) { mutableStateOf(productToEdit?.stockQuantity?.toString() ?: "0") }
+    var savedImportPriceVal by remember(productToEdit) { mutableStateOf(importPriceVal) }
+    var savedSellPriceVal by remember(productToEdit) { mutableStateOf(sellPriceVal) }
+    var savedStockQuantityVal by remember(productToEdit) { mutableStateOf(stockQuantityVal) }
     var imageUriVal by remember(productToEdit) { mutableStateOf(productToEdit?.imageUri) }
     var rawSelectedUri by remember { mutableStateOf<Uri?>(null) }
 
@@ -6085,15 +6272,16 @@ fun EditProductScreen(viewModel: MainViewModel) {
                 actions = {
                     TextButton(
                         onClick = {
+                            focusManager.clearFocus()
                             val prodId = productToEdit?.id
                             if (prodId == null) {
                                 Toast.makeText(context, "Không tìm thấy mặt hàng để chỉnh sửa".t(), Toast.LENGTH_SHORT).show()
                             } else if (nameVal.isBlank()) {
                                 Toast.makeText(context, "Vui lòng nhập tên mặt hàng".t(), Toast.LENGTH_SHORT).show()
                             } else {
-                                val cost = importPriceVal.toDoubleOrNull() ?: 0.0
-                                val sell = sellPriceVal.toDoubleOrNull() ?: 0.0
-                                val stock = stockQuantityVal.toIntOrNull() ?: 0
+                                val cost = importPriceVal.ifBlank { savedImportPriceVal }.toDoubleOrNull() ?: 0.0
+                                val sell = sellPriceVal.ifBlank { savedSellPriceVal }.toDoubleOrNull() ?: 0.0
+                                val stock = stockQuantityVal.ifBlank { savedStockQuantityVal }.toIntOrNull() ?: 0
                                 val catName = if (categoryInputText.isBlank()) "Không danh mục" else categoryInputText
 
                                 viewModel.updateProductInDb(
@@ -6125,7 +6313,10 @@ fun EditProductScreen(viewModel: MainViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingVal)
-                .padding(16.dp),
+                .padding(16.dp)
+                .pointerInput(Unit) {
+                    detectTapGestures(onTap = { focusManager.clearFocus() })
+                },
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // UI Input: Product Name
@@ -6254,9 +6445,14 @@ fun EditProductScreen(viewModel: MainViewModel) {
 
             // 'Giá nhập' (Number)
             item {
+                val renderedImportPriceVal = importPriceVal
                 TextField(
-                    value = TextFieldValue(text = importPriceVal, selection = TextRange(importPriceVal.length)),
-                    onValueChange = { textFieldValue -> importPriceVal = textFieldValue.text.filter { ch -> ch.isDigit() } },
+                    value = TextFieldValue(text = renderedImportPriceVal, selection = TextRange(renderedImportPriceVal.length)),
+                    onValueChange = { textFieldValue ->
+                        if (textFieldValue.text != renderedImportPriceVal) {
+                            importPriceVal = textFieldValue.text.filter { ch -> ch.isDigit() }
+                        }
+                    },
                     label = { Text("Giá nhập".t()) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     visualTransformation = ThousandsSeparatorVisualTransformation(),
@@ -6267,15 +6463,25 @@ fun EditProductScreen(viewModel: MainViewModel) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("input_edit_product_import_price")
+                        .clearOnFocusAndRestoreIfEmpty(
+                            currentValue = importPriceVal,
+                            onValueRestoreOrClear = { importPriceVal = it },
+                            onSavedValueChange = { savedImportPriceVal = it }
+                        )
                 )
             }
 
             // 'Giá bán' (Number)
             item {
                 Column {
+                    val renderedSellPriceVal = sellPriceVal
                     TextField(
-                        value = TextFieldValue(text = sellPriceVal, selection = TextRange(sellPriceVal.length)),
-                        onValueChange = { textFieldValue -> sellPriceVal = textFieldValue.text.filter { ch -> ch.isDigit() } },
+                        value = TextFieldValue(text = renderedSellPriceVal, selection = TextRange(renderedSellPriceVal.length)),
+                        onValueChange = { textFieldValue ->
+                            if (textFieldValue.text != renderedSellPriceVal) {
+                                sellPriceVal = textFieldValue.text.filter { ch -> ch.isDigit() }
+                            }
+                        },
                         label = { Text("Giá bán".t()) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         visualTransformation = ThousandsSeparatorVisualTransformation(),
@@ -6286,6 +6492,11 @@ fun EditProductScreen(viewModel: MainViewModel) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("input_edit_product_sell_price")
+                            .clearOnFocusAndRestoreIfEmpty(
+                                currentValue = sellPriceVal,
+                                onValueRestoreOrClear = { sellPriceVal = it },
+                                onSavedValueChange = { savedSellPriceVal = it }
+                            )
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
@@ -6338,6 +6549,11 @@ fun EditProductScreen(viewModel: MainViewModel) {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("input_edit_product_stock")
+                                .clearOnFocusAndRestoreIfEmpty(
+                                    currentValue = stockQuantityVal,
+                                    onValueRestoreOrClear = { stockQuantityVal = it },
+                                    onSavedValueChange = { savedStockQuantityVal = it }
+                                )
                         )
                     }
                 }
@@ -7027,7 +7243,12 @@ fun CreateCategoryScreen(viewModel: MainViewModel) {
 @Composable
 fun CustomersListScreen(viewModel: MainViewModel) {
     val invoices by viewModel.invoices.collectAsStateWithLifecycle()
+    val currentAccount by viewModel.currentAppAccount.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val accountQrCodeUrl = remember(currentAccount) {
+        currentAccount?.qrCodeUrl?.takeIf { it.isNotBlank() }
+            ?: AccountAuthManager.getActiveAccount(context)?.qrCodeUrl.orEmpty()
+    }
     val prefs = remember { context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE) }
     var searchQuery by remember { mutableStateOf("") }
     var expandedCustomerName by remember { mutableStateOf<String?>(null) }
@@ -7326,7 +7547,8 @@ fun CustomersListScreen(viewModel: MainViewModel) {
                                             invoiceWithItems = invoiceWithItems,
                                             searchQuery = searchQuery,
                                             customerDebt = displayedCustomerDebt,
-                                            showDebtSection = isLatestInvoice && hasCustomerDebt
+                                            showDebtSection = isLatestInvoice && hasCustomerDebt,
+                                            qrCodeUrl = accountQrCodeUrl
                                         )
                                     }
                                 }
@@ -7983,6 +8205,7 @@ fun DebtManagementScreen(viewModel: MainViewModel) {
                                 Spacer(modifier = Modifier.height(8.dp))
                                 
                                 var payAmountStr by remember { mutableStateOf("") }
+                                var savedPayAmountStr by remember { mutableStateOf("") }
                                 
                                 OutlinedTextField(
                                     value = payAmountStr,
@@ -8000,15 +8223,21 @@ fun DebtManagementScreen(viewModel: MainViewModel) {
                                     visualTransformation = ThousandsSeparatorVisualTransformation(),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .testTag("debt_pay_input"),
+                                        .testTag("debt_pay_input")
+                                        .clearOnFocusAndRestoreIfEmpty(
+                                            currentValue = payAmountStr,
+                                            onValueRestoreOrClear = { payAmountStr = it },
+                                            onSavedValueChange = { savedPayAmountStr = it }
+                                        ),
                                     singleLine = true
                                 )
                                 
                                 Spacer(modifier = Modifier.height(10.dp))
 
                                 val onPayClick = { method: String ->
+                                    val effectivePayStr = payAmountStr.ifBlank { savedPayAmountStr }
                                     focusManager.clearFocus()
-                                    val amt = payAmountStr.toDoubleOrNull() ?: 0.0
+                                    val amt = effectivePayStr.toDoubleOrNull() ?: 0.0
                                     if (amt <= 0.0) {
                                         ToastUtils.show(context, "Vui lòng nhập số tiền hợp lệ".t())
                                     } else if (amt > group.totalAmount) {
@@ -8068,6 +8297,7 @@ fun DebtManagementScreen(viewModel: MainViewModel) {
                                         editor.apply()
                                         refreshTrigger++
                                         payAmountStr = ""
+                                        savedPayAmountStr = ""
                                         ToastUtils.show(context, "Đã thanh toán trước thành công số tiền: ".t() + formatCurrency(amt))
                                         
                                         // Real-time update local group state to refresh Dialog
@@ -8402,8 +8632,15 @@ fun ZoomableImageDialog(
                     },
                 contentAlignment = Alignment.Center
             ) {
+                val imageContext = LocalContext.current
                 AsyncImage(
-                    model = Uri.parse(imageUri),
+                    model = remember(imageUri, imageContext) {
+                        coil.request.ImageRequest.Builder(imageContext)
+                            .data(Uri.parse(imageUri))
+                            .size(coil.size.Size.ORIGINAL)
+                            .crossfade(false)
+                            .build()
+                    },
                     contentDescription = null,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -9305,6 +9542,8 @@ fun CreateImportOrderDialog(
 
     var cashInput by remember { mutableStateOf("0") }
     var bankTransferInput by remember { mutableStateOf("0") }
+    var savedCashInput by remember { mutableStateOf("0") }
+    var savedBankTransferInput by remember { mutableStateOf("0") }
     var showLimitConfirmation by remember { mutableStateOf(false) }
     var showExitWarningDialog by remember { mutableStateOf(false) }
 
@@ -9612,43 +9851,77 @@ fun CreateImportOrderDialog(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        val renderedCashInput = cashInput
                         OutlinedTextField(
-                            value = TextFieldValue(text = cashInput, selection = TextRange(cashInput.length)),
+                            value = TextFieldValue(text = renderedCashInput, selection = TextRange(renderedCashInput.length)),
                             onValueChange = { textFieldValue ->
-                                val cleanValue = textFieldValue.text.replace(".", "").filter { it.isDigit() }
-                                val currentClean = cashInput.replace(".", "").filter { it.isDigit() }
-                                if (cleanValue != currentClean) {
-                                    val cashVal = cleanValue.toDoubleOrNull() ?: 0.0
-                                    cashInput = if (cleanValue.isEmpty()) "" else formatDotsInput(cleanValue)
-                                    val transferVal = maxOf(0.0, orderTotal - cashVal)
-                                    bankTransferInput = formatDotsInput(transferVal.toLong().toString())
+                                if (textFieldValue.text != renderedCashInput) {
+                                    val cleanValue = textFieldValue.text.replace(".", "").filter { it.isDigit() }
+                                    val currentClean = renderedCashInput.replace(".", "").filter { it.isDigit() }
+                                    if (cleanValue != currentClean) {
+                                        cashInput = if (cleanValue.isEmpty()) "" else formatDotsInput(cleanValue)
+                                        if (cleanValue.isNotEmpty()) {
+                                            val cashVal = cleanValue.toDoubleOrNull() ?: 0.0
+                                            val transferVal = maxOf(0.0, orderTotal - cashVal)
+                                            bankTransferInput = formatDotsInput(transferVal.toLong().toString())
+                                        }
+                                    }
                                 }
                             },
                             label = { Text("Tiền mặt".t()) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier
                                 .weight(1f)
-                                .testTag("import_payment_cash_input"),
+                                .testTag("import_payment_cash_input")
+                                .clearOnFocusAndRestoreIfEmpty(
+                                    currentValue = cashInput,
+                                    onValueRestoreOrClear = { restored ->
+                                        cashInput = restored
+                                        if (restored.isNotEmpty()) {
+                                            val cashVal = restored.replace(".", "").toDoubleOrNull() ?: 0.0
+                                            val transferVal = maxOf(0.0, orderTotal - cashVal)
+                                            bankTransferInput = formatDotsInput(transferVal.toLong().toString())
+                                        }
+                                    },
+                                    onSavedValueChange = { savedCashInput = it }
+                                ),
                             singleLine = true
                         )
 
+                        val renderedBankTransferInput = bankTransferInput
                         OutlinedTextField(
-                            value = TextFieldValue(text = bankTransferInput, selection = TextRange(bankTransferInput.length)),
+                            value = TextFieldValue(text = renderedBankTransferInput, selection = TextRange(renderedBankTransferInput.length)),
                             onValueChange = { textFieldValue ->
-                                val cleanValue = textFieldValue.text.replace(".", "").filter { it.isDigit() }
-                                val currentClean = bankTransferInput.replace(".", "").filter { it.isDigit() }
-                                if (cleanValue != currentClean) {
-                                    val transferVal = cleanValue.toDoubleOrNull() ?: 0.0
-                                    bankTransferInput = if (cleanValue.isEmpty()) "" else formatDotsInput(cleanValue)
-                                    val cashVal = maxOf(0.0, orderTotal - transferVal)
-                                    cashInput = formatDotsInput(cashVal.toLong().toString())
+                                if (textFieldValue.text != renderedBankTransferInput) {
+                                    val cleanValue = textFieldValue.text.replace(".", "").filter { it.isDigit() }
+                                    val currentClean = renderedBankTransferInput.replace(".", "").filter { it.isDigit() }
+                                    if (cleanValue != currentClean) {
+                                        bankTransferInput = if (cleanValue.isEmpty()) "" else formatDotsInput(cleanValue)
+                                        if (cleanValue.isNotEmpty()) {
+                                            val transferVal = cleanValue.toDoubleOrNull() ?: 0.0
+                                            val cashVal = maxOf(0.0, orderTotal - transferVal)
+                                            cashInput = formatDotsInput(cashVal.toLong().toString())
+                                        }
+                                    }
                                 }
                             },
                             label = { Text("Chuyển khoản".t()) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier
                                 .weight(1f)
-                                .testTag("import_payment_transfer_input"),
+                                .testTag("import_payment_transfer_input")
+                                .clearOnFocusAndRestoreIfEmpty(
+                                    currentValue = bankTransferInput,
+                                    onValueRestoreOrClear = { restored ->
+                                        bankTransferInput = restored
+                                        if (restored.isNotEmpty()) {
+                                            val transferVal = restored.replace(".", "").toDoubleOrNull() ?: 0.0
+                                            val cashVal = maxOf(0.0, orderTotal - transferVal)
+                                            cashInput = formatDotsInput(cashVal.toLong().toString())
+                                        }
+                                    },
+                                    onSavedValueChange = { savedBankTransferInput = it }
+                                ),
                             singleLine = true
                         )
                     }
@@ -9658,8 +9931,9 @@ fun CreateImportOrderDialog(
                     // Button "Hoàn thành đơn" at the bottom
                     Button(
                         onClick = {
-                            val cashPaid = cashInput.replace(".", "").toDoubleOrNull() ?: 0.0
-                            val transferPaid = bankTransferInput.replace(".", "").toDoubleOrNull() ?: 0.0
+                            focusManager.clearFocus()
+                            val cashPaid = cashInput.ifBlank { savedCashInput }.replace(".", "").toDoubleOrNull() ?: 0.0
+                            val transferPaid = bankTransferInput.ifBlank { savedBankTransferInput }.replace(".", "").toDoubleOrNull() ?: 0.0
 
                             if (cashPaid > finalTienMat || transferPaid > finalTaiKhoan) {
                                 showLimitConfirmation = true
@@ -9855,6 +10129,8 @@ fun AddProductToImportDialog(
     var selectedProduct by remember { mutableStateOf<Product?>(null) }
     var quantityText by remember { mutableStateOf("1") }
     var importPriceText by remember { mutableStateOf("") }
+    var savedQuantityText by remember { mutableStateOf("1") }
+    var savedImportPriceText by remember { mutableStateOf("") }
     var isCreatedJustNow by remember { mutableStateOf(false) }
 
     var searchQuery by remember { mutableStateOf("") }
@@ -9863,17 +10139,6 @@ fun AddProductToImportDialog(
     var showCreateNewProductDialog by remember { mutableStateOf(false) }
 
     val quantityFocusRequester = remember { FocusRequester() }
-
-    LaunchedEffect(selectedProduct) {
-        if (selectedProduct != null && !isCreatedJustNow) {
-            kotlinx.coroutines.delay(100)
-            try {
-                quantityFocusRequester.requestFocus()
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-    }
 
     val importOrders by viewModel.importOrders.collectAsStateWithLifecycle(emptyList())
 
@@ -10068,30 +10333,45 @@ fun AddProductToImportDialog(
                     ) {
                         OutlinedTextField(
                             value = quantityText,
-                            onValueChange = { quantityText = it },
+                            onValueChange = { quantityText = it.filter { ch -> ch.isDigit() } },
                             label = { Text("Số lượng".t()) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier
                                 .weight(1f)
                                 .focusRequester(quantityFocusRequester)
-                                .testTag("import_quantity_input"),
+                                .testTag("import_quantity_input")
+                                .clearOnFocusAndRestoreIfEmpty(
+                                    currentValue = quantityText,
+                                    onValueRestoreOrClear = { quantityText = it },
+                                    onSavedValueChange = { savedQuantityText = it }
+                                ),
                             singleLine = true
                         )
 
+                        val renderedImportPriceText = importPriceText
                         OutlinedTextField(
-                            value = TextFieldValue(text = importPriceText, selection = TextRange(importPriceText.length)),
-                            onValueChange = { textFieldValue -> importPriceText = formatDotsInput(textFieldValue.text) },
+                            value = TextFieldValue(text = renderedImportPriceText, selection = TextRange(renderedImportPriceText.length)),
+                            onValueChange = { textFieldValue ->
+                                if (textFieldValue.text != renderedImportPriceText) {
+                                    importPriceText = formatDotsInput(textFieldValue.text)
+                                }
+                            },
                             label = { Text("Giá nhập mới".t()) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier
                                 .weight(1.5f)
-                                .testTag("import_price_input"),
+                                .testTag("import_price_input")
+                                .clearOnFocusAndRestoreIfEmpty(
+                                    currentValue = importPriceText,
+                                    onValueRestoreOrClear = { importPriceText = it },
+                                    onSavedValueChange = { savedImportPriceText = it }
+                                ),
                             singleLine = true
                         )
                     }
                     
                     val oldPrice = prod.importPrice
-                    val newPrice = importPriceText.replace(".", "").toDoubleOrNull() ?: 0.0
+                    val newPrice = importPriceText.ifBlank { savedImportPriceText }.replace(".", "").toDoubleOrNull() ?: 0.0
                     
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -10133,11 +10413,13 @@ fun AddProductToImportDialog(
             }
         },
         confirmButton = {
+            val effectiveQty = quantityText.ifBlank { savedQuantityText }.toIntOrNull() ?: 0
             Button(
                 onClick = {
+                    focusManager.clearFocus()
                     val prod = selectedProduct
-                    val qty = quantityText.toIntOrNull() ?: 0
-                    val prc = importPriceText.replace(".", "").toDoubleOrNull() ?: 0.0
+                    val qty = quantityText.ifBlank { savedQuantityText }.toIntOrNull() ?: 0
+                    val prc = importPriceText.ifBlank { savedImportPriceText }.replace(".", "").toDoubleOrNull() ?: 0.0
                     if (prod != null && qty > 0 && prc >= 0.0) {
                         onAdd(
                             ImportOrderItemTemp(
@@ -10149,7 +10431,7 @@ fun AddProductToImportDialog(
                         )
                     }
                 },
-                enabled = selectedProduct != null && (quantityText.toIntOrNull() ?: 0) > 0,
+                enabled = selectedProduct != null && effectiveQty > 0,
                 modifier = Modifier.testTag("confirm_add_product_btn")
             ) {
                 Text("THÊM".t())
@@ -10197,6 +10479,9 @@ fun CreateNewProductInImportDialog(
     var sellPriceVal by remember { mutableStateOf("") }
     var trackInventoryVal by remember { mutableStateOf(true) }
     var stockQuantityVal by remember { mutableStateOf("1") }
+    var savedImportPriceVal by remember { mutableStateOf("") }
+    var savedSellPriceVal by remember { mutableStateOf("") }
+    var savedStockQuantityVal by remember { mutableStateOf("1") }
     var imageUriVal by remember { mutableStateOf<String?>(null) }
     var rawSelectedUri by remember { mutableStateOf<Uri?>(null) }
 
@@ -10364,21 +10649,43 @@ fun CreateNewProductInImportDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    val renderedImportPriceVal = importPriceVal
                     OutlinedTextField(
-                        value = TextFieldValue(text = importPriceVal, selection = TextRange(importPriceVal.length)),
-                        onValueChange = { textFieldValue -> importPriceVal = formatDotsInput(textFieldValue.text) },
+                        value = TextFieldValue(text = renderedImportPriceVal, selection = TextRange(renderedImportPriceVal.length)),
+                        onValueChange = { textFieldValue ->
+                            if (textFieldValue.text != renderedImportPriceVal) {
+                                importPriceVal = formatDotsInput(textFieldValue.text)
+                            }
+                        },
                         label = { Text("Giá nhập".t()) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clearOnFocusAndRestoreIfEmpty(
+                                currentValue = importPriceVal,
+                                onValueRestoreOrClear = { importPriceVal = it },
+                                onSavedValueChange = { savedImportPriceVal = it }
+                            ),
                         singleLine = true
                     )
 
+                    val renderedSellPriceVal = sellPriceVal
                     OutlinedTextField(
-                        value = TextFieldValue(text = sellPriceVal, selection = TextRange(sellPriceVal.length)),
-                        onValueChange = { textFieldValue -> sellPriceVal = formatDotsInput(textFieldValue.text) },
+                        value = TextFieldValue(text = renderedSellPriceVal, selection = TextRange(renderedSellPriceVal.length)),
+                        onValueChange = { textFieldValue ->
+                            if (textFieldValue.text != renderedSellPriceVal) {
+                                sellPriceVal = formatDotsInput(textFieldValue.text)
+                            }
+                        },
                         label = { Text("Giá bán".t()) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clearOnFocusAndRestoreIfEmpty(
+                                currentValue = sellPriceVal,
+                                onValueRestoreOrClear = { sellPriceVal = it },
+                                onSavedValueChange = { savedSellPriceVal = it }
+                            ),
                         singleLine = true
                     )
                 }
@@ -10396,10 +10703,17 @@ fun CreateNewProductInImportDialog(
 
                 OutlinedTextField(
                     value = stockQuantityVal,
-                    onValueChange = { stockQuantityVal = it },
+                    onValueChange = { stockQuantityVal = it.filter { ch -> ch.isDigit() } },
                     label = { Text("Số lượng nhập".t()) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth().testTag("new_product_import_quantity_input"),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("new_product_import_quantity_input")
+                        .clearOnFocusAndRestoreIfEmpty(
+                            currentValue = stockQuantityVal,
+                            onValueRestoreOrClear = { stockQuantityVal = it },
+                            onSavedValueChange = { savedStockQuantityVal = it }
+                        ),
                     singleLine = true
                 )
 
@@ -10452,12 +10766,13 @@ fun CreateNewProductInImportDialog(
         confirmButton = {
             Button(
                 onClick = {
+                    focusManager.clearFocus()
                     if (nameVal.isBlank()) {
                         Toast.makeText(context, "Vui lòng nhập tên mặt hàng".t(), Toast.LENGTH_SHORT).show()
                     } else {
-                        val cost = importPriceVal.replace(".", "").toDoubleOrNull() ?: 0.0
-                        val sell = sellPriceVal.replace(".", "").toDoubleOrNull() ?: 0.0
-                        val stock = stockQuantityVal.toIntOrNull() ?: 1
+                        val cost = importPriceVal.ifBlank { savedImportPriceVal }.replace(".", "").toDoubleOrNull() ?: 0.0
+                        val sell = sellPriceVal.ifBlank { savedSellPriceVal }.replace(".", "").toDoubleOrNull() ?: 0.0
+                        val stock = stockQuantityVal.ifBlank { savedStockQuantityVal }.toIntOrNull() ?: 1
                         val finalStock = if (stock > 0) stock else 1
                         val catName = if (categoryInputText.isBlank()) "Không danh mục" else categoryInputText
 
@@ -10913,6 +11228,8 @@ fun EditImportItemDetailsDialog(
     val focusManager = LocalFocusManager.current
     var quantityText by remember { mutableStateOf(item.quantity.toString()) }
     var importPriceText by remember { mutableStateOf(formatDotsInput(item.importPrice.toLong().toString())) }
+    var savedQuantityText by remember { mutableStateOf(quantityText) }
+    var savedImportPriceText by remember { mutableStateOf(importPriceText) }
     var showReturnDialog by remember { mutableStateOf(false) }
     var showConfirmReturnDialog by remember { mutableStateOf(false) }
     var pendingReturnQty by remember { mutableStateOf(0) }
@@ -10965,6 +11282,8 @@ fun EditImportItemDetailsDialog(
     if (showReturnDialog) {
         var returnQtyText by remember { mutableStateOf(currentStock.toString()) }
         var returnPriceText by remember { mutableStateOf(formatDotsInput(item.importPrice.toLong().toString())) }
+        var savedReturnQtyText by remember { mutableStateOf(returnQtyText) }
+        var savedReturnPriceText by remember { mutableStateOf(returnPriceText) }
         val focusManagerReturn = LocalFocusManager.current
 
         AlertDialog(
@@ -11002,21 +11321,40 @@ fun EditImportItemDetailsDialog(
                         },
                         label = { Text("Số lượng hoàn".t() + " (${"Hàng tồn:".t()} $currentStock)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth().testTag("return_qty_input"),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("return_qty_input")
+                            .clearOnFocusAndRestoreIfEmpty(
+                                currentValue = returnQtyText,
+                                onValueRestoreOrClear = { returnQtyText = it },
+                                onSavedValueChange = { savedReturnQtyText = it }
+                            ),
                         singleLine = true
                     )
 
+                    val renderedReturnPriceText = returnPriceText
                     OutlinedTextField(
-                        value = TextFieldValue(text = returnPriceText, selection = TextRange(returnPriceText.length)),
-                        onValueChange = { textFieldValue -> returnPriceText = formatDotsInput(textFieldValue.text) },
+                        value = TextFieldValue(text = renderedReturnPriceText, selection = TextRange(renderedReturnPriceText.length)),
+                        onValueChange = { textFieldValue ->
+                            if (textFieldValue.text != renderedReturnPriceText) {
+                                returnPriceText = formatDotsInput(textFieldValue.text)
+                            }
+                        },
                         label = { Text("Giá hoàn hàng".t()) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth().testTag("return_price_input"),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("return_price_input")
+                            .clearOnFocusAndRestoreIfEmpty(
+                                currentValue = returnPriceText,
+                                onValueRestoreOrClear = { returnPriceText = it },
+                                onSavedValueChange = { savedReturnPriceText = it }
+                            ),
                         singleLine = true
                     )
 
-                    val qty = returnQtyText.toIntOrNull() ?: 0
-                    val prc = returnPriceText.replace(".", "").toDoubleOrNull() ?: 0.0
+                    val qty = returnQtyText.ifBlank { savedReturnQtyText }.toIntOrNull() ?: 0
+                    val prc = returnPriceText.ifBlank { savedReturnPriceText }.replace(".", "").toDoubleOrNull() ?: 0.0
                     val refundVal = qty * prc
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -11041,17 +11379,19 @@ fun EditImportItemDetailsDialog(
                 }
             },
             confirmButton = {
+                val effectiveReturnQty = returnQtyText.ifBlank { savedReturnQtyText }.toIntOrNull() ?: 0
                 Button(
                     onClick = {
-                        val qty = returnQtyText.toIntOrNull() ?: 0
-                        val prc = returnPriceText.replace(".", "").toDoubleOrNull() ?: 0.0
+                        focusManagerReturn.clearFocus()
+                        val qty = returnQtyText.ifBlank { savedReturnQtyText }.toIntOrNull() ?: 0
+                        val prc = returnPriceText.ifBlank { savedReturnPriceText }.replace(".", "").toDoubleOrNull() ?: 0.0
                         if (qty > 0 && prc >= 0.0) {
                             pendingReturnQty = qty
                             pendingReturnPrice = prc
                             showConfirmReturnDialog = true
                         }
                     },
-                    enabled = (returnQtyText.toIntOrNull() ?: 0) > 0,
+                    enabled = effectiveReturnQty > 0,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error
                     ),
@@ -11115,33 +11455,42 @@ fun EditImportItemDetailsDialog(
                     }
                 }
 
-                var wasQuantityFocused by remember { mutableStateOf(false) }
                 OutlinedTextField(
                     value = quantityText,
-                    onValueChange = { quantityText = it },
+                    onValueChange = { quantityText = it.filter { ch -> ch.isDigit() } },
                     label = { Text("Số lượng".t()) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onFocusChanged { focusState ->
-                            if (focusState.isFocused && !wasQuantityFocused) {
-                                quantityText = ""
-                            }
-                            wasQuantityFocused = focusState.isFocused
-                        },
+                        .clearOnFocusAndRestoreIfEmpty(
+                            currentValue = quantityText,
+                            onValueRestoreOrClear = { quantityText = it },
+                            onSavedValueChange = { savedQuantityText = it }
+                        ),
                     singleLine = true
                 )
 
+                val renderedImportPriceText = importPriceText
                 OutlinedTextField(
-                    value = TextFieldValue(text = importPriceText, selection = TextRange(importPriceText.length)),
-                    onValueChange = { textFieldValue -> importPriceText = formatDotsInput(textFieldValue.text) },
+                    value = TextFieldValue(text = renderedImportPriceText, selection = TextRange(renderedImportPriceText.length)),
+                    onValueChange = { textFieldValue ->
+                        if (textFieldValue.text != renderedImportPriceText) {
+                            importPriceText = formatDotsInput(textFieldValue.text)
+                        }
+                    },
                     label = { Text("Giá nhập mới".t()) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clearOnFocusAndRestoreIfEmpty(
+                            currentValue = importPriceText,
+                            onValueRestoreOrClear = { importPriceText = it },
+                            onSavedValueChange = { savedImportPriceText = it }
+                        ),
                     singleLine = true
                 )
 
-                val newPrice = importPriceText.replace(".", "").toDoubleOrNull() ?: 0.0
+                val newPrice = importPriceText.ifBlank { savedImportPriceText }.replace(".", "").toDoubleOrNull() ?: 0.0
 
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -11165,15 +11514,17 @@ fun EditImportItemDetailsDialog(
             }
         },
         confirmButton = {
+            val effectiveQty = quantityText.ifBlank { savedQuantityText }.toIntOrNull() ?: 0
             Button(
                 onClick = {
-                    val qty = quantityText.toIntOrNull() ?: 0
-                    val prc = importPriceText.replace(".", "").toDoubleOrNull() ?: 0.0
+                    focusManager.clearFocus()
+                    val qty = quantityText.ifBlank { savedQuantityText }.toIntOrNull() ?: 0
+                    val prc = importPriceText.ifBlank { savedImportPriceText }.replace(".", "").toDoubleOrNull() ?: 0.0
                     if (qty > 0 && prc >= 0.0) {
                         onSave(item.copy(quantity = qty, importPrice = prc))
                     }
                 },
-                enabled = (quantityText.toIntOrNull() ?: 0) > 0
+                enabled = effectiveQty > 0
             ) {
                 Text("CẬP NHẬT".t())
             }
@@ -11186,7 +11537,7 @@ fun EditImportItemDetailsDialog(
     )
 }
 
-fun loadScaledBitmap(context: Context, uri: Uri, maxDimension: Int = 1200): Bitmap? {
+fun loadScaledBitmap(context: Context, uri: Uri, maxDimension: Int = 4096): Bitmap? {
     return try {
         val options = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
@@ -11206,6 +11557,7 @@ fun loadScaledBitmap(context: Context, uri: Uri, maxDimension: Int = 1200): Bitm
 
         val decodeOptions = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         
         var decoded: Bitmap? = null
@@ -11259,7 +11611,7 @@ fun saveCroppedImage(context: Context, bitmap: Bitmap): Uri? {
         val filename = "cropped_product_${System.currentTimeMillis()}.jpg"
         val file = File(context.filesDir, filename)
         FileOutputStream(file).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 100, out)
             out.flush()
         }
         Uri.fromFile(file)
@@ -11596,7 +11948,8 @@ fun CustomerInvoiceCard(
     invoiceWithItems: InvoiceWithItems,
     searchQuery: String,
     customerDebt: Double = 0.0,
-    showDebtSection: Boolean = customerDebt > 0.0
+    showDebtSection: Boolean = customerDebt > 0.0,
+    qrCodeUrl: String = ""
 ) {
     val inv = invoiceWithItems.invoice
     val items = invoiceWithItems.items
@@ -11613,45 +11966,80 @@ fun CustomerInvoiceCard(
         Column(modifier = Modifier.padding(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Đơn".t() + " #${inv.id} - ${formatDate(inv.timestamp)}",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
-                )
-            }
-            Spacer(modifier = Modifier.height(4.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Khách hàng: ".t() + inv.displayCustomerName.ifBlank { "Khách lẻ".t() },
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "Đơn".t() + " #${inv.id} - ${formatDate(inv.timestamp)}",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Khách hàng: ".t() + inv.displayCustomerName.ifBlank { "Khách lẻ".t() },
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (qrCodeUrl.isNotBlank()) {
                     if (showProfit) {
                         Text(
                             text = "Tiền lãi: ".t() + formatCurrency(inv.profit),
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp,
-                            color = if (inv.profit >= 0) Color(0xFF4CAF50) else Color.Red
+                            color = if (inv.profit >= 0) Color(0xFF4CAF50) else Color.Red,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { showProfit = false }
+                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                .testTag("toggle_customer_order_profit_${inv.id}")
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                    } else {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { showProfit = true }
+                                .testTag("toggle_customer_order_profit_${inv.id}")
+                        ) {
+                            CustomerOrderQrBadge(
+                                qrCodeUrl = qrCodeUrl,
+                                size = 48.dp
+                            )
+                        }
                     }
-                    IconButton(
-                        onClick = { showProfit = !showProfit },
-                        modifier = Modifier.size(24.dp).padding(2.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (showProfit) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                            contentDescription = "Toggle Profit",
-                            tint = Color(0xFF4CAF50), // Green color for the eye
-                            modifier = Modifier.size(16.dp)
-                        )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (showProfit) {
+                            Text(
+                                text = "Tiền lãi: ".t() + formatCurrency(inv.profit),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                color = if (inv.profit >= 0) Color(0xFF4CAF50) else Color.Red
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        IconButton(
+                            onClick = { showProfit = !showProfit },
+                            modifier = Modifier
+                                .size(24.dp)
+                                .padding(2.dp)
+                                .testTag("toggle_customer_order_profit_${inv.id}")
+                        ) {
+                            Icon(
+                                imageVector = if (showProfit) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                contentDescription = "Toggle Profit",
+                                tint = Color(0xFF4CAF50),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -12669,8 +13057,15 @@ fun InvoiceImagePreviewAndSaveDialog(
                         },
                     contentAlignment = Alignment.Center
                 ) {
+                    val previewContext = LocalContext.current
                     AsyncImage(
-                        model = imageUri,
+                        model = remember(imageUri, previewContext) {
+                            coil.request.ImageRequest.Builder(previewContext)
+                                .data(imageUri)
+                                .size(coil.size.Size.ORIGINAL)
+                                .crossfade(false)
+                                .build()
+                        },
                         contentDescription = "Hóa đơn gốc".t(),
                         modifier = Modifier
                             .fillMaxSize()
@@ -12755,8 +13150,15 @@ fun InvoiceImageViewerDialog(
             color = Color.Black
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
+                val viewerContext = LocalContext.current
                 AsyncImage(
-                    model = Uri.parse(imageUri),
+                    model = remember(imageUri, viewerContext) {
+                        coil.request.ImageRequest.Builder(viewerContext)
+                            .data(Uri.parse(imageUri))
+                            .size(coil.size.Size.ORIGINAL)
+                            .crossfade(false)
+                            .build()
+                    },
                     contentDescription = "Hóa đơn gốc".t(),
                     modifier = Modifier
                         .fillMaxSize()

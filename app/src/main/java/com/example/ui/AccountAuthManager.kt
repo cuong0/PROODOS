@@ -26,7 +26,8 @@ data class RegisteredAccount(
     val salt: String,
     val userId: String,
     val registeredAt: Long = System.currentTimeMillis(),
-    val avatarUrl: String = ""
+    val avatarUrl: String = "",
+    val qrCodeUrl: String = ""
 )
 
 data class PasswordValidationResult(
@@ -87,6 +88,7 @@ object AccountAuthManager {
             put("userId", account.userId)
             put("registeredAt", account.registeredAt)
             put("avatarUrl", account.avatarUrl)
+            put("qrCodeUrl", account.qrCodeUrl)
         }
 
         val jsonString = json.toString()
@@ -147,7 +149,8 @@ object AccountAuthManager {
                                 salt = json.optString("salt", ""),
                                 userId = json.optString("userId", ""),
                                 registeredAt = json.optLong("registeredAt", System.currentTimeMillis()),
-                                avatarUrl = json.optString("avatarUrl", "")
+                                avatarUrl = json.optString("avatarUrl", ""),
+                                qrCodeUrl = json.optString("qrCodeUrl", "")
                             )
                         )
                     }
@@ -171,7 +174,8 @@ object AccountAuthManager {
                 salt = json.getString("salt"),
                 userId = json.optString("userId", userId),
                 registeredAt = json.optLong("registeredAt", System.currentTimeMillis()),
-                avatarUrl = json.optString("avatarUrl", "")
+                avatarUrl = json.optString("avatarUrl", ""),
+                qrCodeUrl = json.optString("qrCodeUrl", "")
             )
         } catch (e: Exception) {
             null
@@ -212,7 +216,8 @@ object AccountAuthManager {
                         salt = json.getString("salt"),
                         userId = json.optString("userId", ""),
                         registeredAt = json.optLong("registeredAt", System.currentTimeMillis()),
-                        avatarUrl = json.optString("avatarUrl", "")
+                        avatarUrl = json.optString("avatarUrl", ""),
+                        qrCodeUrl = json.optString("qrCodeUrl", "")
                     )
                 } catch (e: Exception) {
                     Log.e(TAG, "Error parsing local account JSON for key $k", e)
@@ -249,7 +254,8 @@ object AccountAuthManager {
                             salt = json.getString("salt"),
                             userId = json.optString("userId", ""),
                             registeredAt = json.optLong("registeredAt", System.currentTimeMillis()),
-                            avatarUrl = json.optString("avatarUrl", "")
+                            avatarUrl = json.optString("avatarUrl", ""),
+                            qrCodeUrl = json.optString("qrCodeUrl", "")
                         )
                     }
                 } catch (e: Exception) {
@@ -292,6 +298,17 @@ object AccountAuthManager {
         val cleanStoreLower = cleanStore.lowercase()
         val unaccentedStore = removeVietnameseDiacritics(cleanStore)
 
+        val cloudAvatarUrl = try {
+            syncManager.uploadOriginalImageToCloud(syncManager.appContext, userId, account.avatarUrl, "avatar_$userId")
+        } catch (_: Exception) {
+            account.avatarUrl
+        }
+        val cloudQrCodeUrl = try {
+            syncManager.uploadOriginalImageToCloud(syncManager.appContext, userId, account.qrCodeUrl, "qr_$userId")
+        } catch (_: Exception) {
+            account.qrCodeUrl
+        }
+
         val authMap = mutableMapOf<String, Any>(
             "email" to cleanEmail,
             "emailPrefix" to emailPrefix,
@@ -301,7 +318,8 @@ object AccountAuthManager {
             "passwordHash" to account.passwordHash,
             "salt" to account.salt,
             "userId" to userId,
-            "avatarUrl" to account.avatarUrl,
+            "avatarUrl" to cloudAvatarUrl,
+            "qrCodeUrl" to cloudQrCodeUrl,
             "updatedAt" to FieldValue.serverTimestamp()
         )
 
@@ -378,14 +396,22 @@ object AccountAuthManager {
                 val storeName = doc.getString("storeName") ?: ""
                 val passwordHash = doc.getString("passwordHash") ?: return@withTimeoutOrNull null
                 val salt = doc.getString("salt") ?: ""
-                val avatarUrl = doc.getString("avatarUrl") ?: ""
+                val rawAvatarUrl = doc.getString("avatarUrl") ?: ""
+                val avatarUrl = if (rawAvatarUrl.startsWith("chunked_image:")) {
+                    syncManager.resolveCloudImageToLocalUri(syncManager.appContext, userId, rawAvatarUrl, "avatar", 0) ?: rawAvatarUrl
+                } else rawAvatarUrl
+                val rawQrCodeUrl = doc.getString("qrCodeUrl") ?: ""
+                val qrCodeUrl = if (rawQrCodeUrl.startsWith("chunked_image:")) {
+                    syncManager.resolveCloudImageToLocalUri(syncManager.appContext, userId, rawQrCodeUrl, "qr", 0) ?: rawQrCodeUrl
+                } else rawQrCodeUrl
                 RegisteredAccount(
                     email = email,
                     storeName = storeName,
                     passwordHash = passwordHash,
                     salt = salt,
                     userId = userId,
-                    avatarUrl = avatarUrl
+                    avatarUrl = avatarUrl,
+                    qrCodeUrl = qrCodeUrl
                 )
             } else {
                 null
@@ -414,13 +440,15 @@ object AccountAuthManager {
                 val userId = doc.getString("userId")?.takeIf { it.isNotBlank() }
                     ?: deterministicUserIdForEmail(email)
                 val avatarUrl = doc.getString("avatarUrl") ?: ""
+                val qrCodeUrl = doc.getString("qrCodeUrl") ?: ""
                 return RegisteredAccount(
                     email = email,
                     storeName = storeName,
                     passwordHash = passwordHash,
                     salt = salt,
                     userId = userId,
-                    avatarUrl = avatarUrl
+                    avatarUrl = avatarUrl,
+                    qrCodeUrl = qrCodeUrl
                 )
             }
             return null
@@ -461,8 +489,18 @@ object AccountAuthManager {
                     }.awaitAll().firstOrNull { it != null }
                 }
             }
+            suspend fun resolveAccountImages(acc: RegisteredAccount): RegisteredAccount {
+                val resolvedAvatar = if (acc.avatarUrl.startsWith("chunked_image:")) {
+                    syncManager.resolveCloudImageToLocalUri(syncManager.appContext, acc.userId, acc.avatarUrl, "avatar", 0) ?: acc.avatarUrl
+                } else acc.avatarUrl
+                val resolvedQr = if (acc.qrCodeUrl.startsWith("chunked_image:")) {
+                    syncManager.resolveCloudImageToLocalUri(syncManager.appContext, acc.userId, acc.qrCodeUrl, "qr", 0) ?: acc.qrCodeUrl
+                } else acc.qrCodeUrl
+                return acc.copy(avatarUrl = resolvedAvatar, qrCodeUrl = resolvedQr)
+            }
+
             if (directHit != null) {
-                return@withTimeoutOrNull directHit
+                return@withTimeoutOrNull resolveAccountImages(directHit)
             }
 
             // Đợt 2: Truy vấn song song theo các trường email, emailPrefix, storeName (tối đa 2 giây)
@@ -509,7 +547,7 @@ object AccountAuthManager {
                 }
             }
             if (queryHit != null) {
-                return@withTimeoutOrNull queryHit
+                return@withTimeoutOrNull resolveAccountImages(queryHit)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error looking up account by input: $input", e)
@@ -559,6 +597,7 @@ object AccountAuthManager {
         account: RegisteredAccount,
         newStoreName: String? = null,
         newAvatarUrl: String? = null,
+        newQrCodeUrl: String? = null,
         newPassword: String? = null
     ): RegisteredAccount {
         var updated = account
@@ -567,6 +606,9 @@ object AccountAuthManager {
         }
         if (newAvatarUrl != null) {
             updated = updated.copy(avatarUrl = newAvatarUrl.trim())
+        }
+        if (newQrCodeUrl != null) {
+            updated = updated.copy(qrCodeUrl = newQrCodeUrl.trim())
         }
         if (!newPassword.isNullOrBlank()) {
             val newSalt = java.util.UUID.randomUUID().toString().take(16)
@@ -588,7 +630,22 @@ object AccountAuthManager {
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 if (updated.avatarUrl.isNotBlank()) {
-                    userUpdateMap["photoURL"] = updated.avatarUrl
+                    val cloudAvatar = try {
+                        syncManager.uploadOriginalImageToCloud(context, updated.userId, updated.avatarUrl, "avatar_${updated.userId}")
+                    } catch (_: Exception) {
+                        updated.avatarUrl
+                    }
+                    userUpdateMap["photoURL"] = cloudAvatar
+                }
+                if (updated.qrCodeUrl.isNotBlank()) {
+                    val cloudQr = try {
+                        syncManager.uploadOriginalImageToCloud(context, updated.userId, updated.qrCodeUrl, "qr_${updated.userId}")
+                    } catch (_: Exception) {
+                        updated.qrCodeUrl
+                    }
+                    userUpdateMap["qrCodeUrl"] = cloudQr
+                } else if (newQrCodeUrl != null) {
+                    userUpdateMap["qrCodeUrl"] = ""
                 }
                 withTimeoutOrNull(2500L) {
                     syncManager.firestore.collection("users").document(updated.userId)

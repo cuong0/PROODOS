@@ -98,6 +98,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         context: Context,
         newStoreName: String? = null,
         newAvatarUrl: String? = null,
+        newQrCodeUrl: String? = null,
         newPassword: String? = null,
         onResult: (Boolean, String?) -> Unit
     ) {
@@ -114,6 +115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     account = account,
                     newStoreName = newStoreName,
                     newAvatarUrl = newAvatarUrl,
+                    newQrCodeUrl = newQrCodeUrl,
                     newPassword = newPassword
                 )
                 _currentAppAccount.value = updated
@@ -192,9 +194,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     Log.e("MainViewModel", "Error deleting local json backup files", e)
                 }
 
-                // 3. Xóa sạch ảnh đại diện, ảnh hóa đơn, ảnh sản phẩm đã lưu cục bộ
+                // 3. Xóa sạch ảnh đại diện, mã QR, ảnh hóa đơn, ảnh sản phẩm đã lưu cục bộ
                 try {
                     File(context.filesDir, "avatars").deleteRecursively()
+                    File(context.filesDir, "qrcodes").deleteRecursively()
                     File(context.filesDir, "invoice_images").deleteRecursively()
                     File(context.filesDir, "product_images").deleteRecursively()
                     File(context.filesDir, "synced_images").deleteRecursively()
@@ -849,6 +852,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 manualCash?.let { manualCashAdjustment.value = it }
                 manualAccount?.let { manualAccountAdjustment.value = it }
+            }
+        }
+        syncManager.onAccountAuthUpdated = { cloudAvatar, cloudQr, cloudStore ->
+            viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                val cur = _currentAppAccount.value
+                if (cur != null) {
+                    val updated = cur.copy(
+                        avatarUrl = cloudAvatar ?: cur.avatarUrl,
+                        qrCodeUrl = cloudQr ?: cur.qrCodeUrl,
+                        storeName = if (!cloudStore.isNullOrBlank()) cloudStore else cur.storeName
+                    )
+                    if (updated != cur) {
+                        _currentAppAccount.value = updated
+                        AccountAuthManager.saveAccountLocally(getApplication(), updated)
+                        AccountAuthManager.saveActiveAccount(getApplication(), updated)
+                    }
+                }
             }
         }
         val activeAccount = AccountAuthManager.getActiveAccount(getApplication())

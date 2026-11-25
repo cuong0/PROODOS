@@ -98,12 +98,13 @@ class FirestoreSyncManager(
         }
     }
 
+    val appContext: Context get() = context
+
     var onSettingsUpdated: ((storeName: String?, isDarkMode: Boolean?, isGridView: Boolean?, currentLanguage: String?, manualCash: Double?, manualAccount: Double?) -> Unit)? = null
+    var onAccountAuthUpdated: ((avatarUrl: String?, qrCodeUrl: String?, storeName: String?) -> Unit)? = null
 
-    fun uriToBase64(context: Context, uriString: String?): String? {
+    private fun readRawImageBytes(context: Context, uriString: String?): Pair<ByteArray, String>? {
         if (uriString.isNullOrBlank()) return null
-        if (uriString.startsWith("data:image/")) return uriString
-
         return try {
             val uri = Uri.parse(uriString)
             val stream = when {
@@ -114,7 +115,13 @@ class FirestoreSyncManager(
                         val fInFiles = File(context.filesDir, f.name)
                         if (fInFiles.exists()) FileInputStream(fInFiles) else {
                             val fInSynced = File(File(context.filesDir, "synced_images"), f.name)
-                            if (fInSynced.exists()) FileInputStream(fInSynced) else null
+                            if (fInSynced.exists()) FileInputStream(fInSynced) else {
+                                val fInQr = File(File(context.filesDir, "qrcodes"), f.name)
+                                if (fInQr.exists()) FileInputStream(fInQr) else {
+                                    val fInAvatars = File(File(context.filesDir, "avatars"), f.name)
+                                    if (fInAvatars.exists()) FileInputStream(fInAvatars) else null
+                                }
+                            }
                         }
                     }
                 }
@@ -135,34 +142,108 @@ class FirestoreSyncManager(
                         if (fInFiles.exists()) FileInputStream(fInFiles) else {
                             val syncedDir = File(context.filesDir, "synced_images")
                             val fInSynced = File(syncedDir, fileName)
-                            if (fInSynced.exists()) FileInputStream(fInSynced) else null
+                            if (fInSynced.exists()) FileInputStream(fInSynced) else {
+                                val fInQr = File(File(context.filesDir, "qrcodes"), fileName)
+                                if (fInQr.exists()) FileInputStream(fInQr) else {
+                                    val fInAvatars = File(File(context.filesDir, "avatars"), fileName)
+                                    if (fInAvatars.exists()) FileInputStream(fInAvatars) else null
+                                }
+                            }
                         }
                     }
                 }
             } ?: return null
 
-            val originalBitmap = stream.use { BitmapFactory.decodeStream(it) } ?: return null
+            // Đọc nguyên bản 100% byte gốc của file ảnh, tuyệt đối không giảm kích thước hay nén làm giảm chất lượng
+            val rawBytes = stream.use { it.readBytes() }
+            if (rawBytes.isEmpty()) return null
 
-            val maxDim = 800
-            val width = originalBitmap.width
-            val height = originalBitmap.height
-            val scaledBitmap = if (width > maxDim || height > maxDim) {
-                val ratio = minOf(maxDim.toFloat() / width, maxDim.toFloat() / height)
-                val newW = (width * ratio).toInt().coerceAtLeast(1)
-                val newH = (height * ratio).toInt().coerceAtLeast(1)
-                Bitmap.createScaledBitmap(originalBitmap, newW, newH, true)
-            } else {
-                originalBitmap
+            val mimeType = when {
+                rawBytes.size >= 4 &&
+                    rawBytes[0] == 0x89.toByte() &&
+                    rawBytes[1] == 0x50.toByte() &&
+                    rawBytes[2] == 0x4E.toByte() &&
+                    rawBytes[3] == 0x47.toByte() -> "image/png"
+                rawBytes.size >= 12 &&
+                    rawBytes[0] == 'R'.code.toByte() &&
+                    rawBytes[1] == 'I'.code.toByte() &&
+                    rawBytes[2] == 'F'.code.toByte() &&
+                    rawBytes[3] == 'F'.code.toByte() &&
+                    rawBytes[8] == 'W'.code.toByte() &&
+                    rawBytes[9] == 'E'.code.toByte() &&
+                    rawBytes[10] == 'B'.code.toByte() &&
+                    rawBytes[11] == 'P'.code.toByte() -> "image/webp"
+                else -> "image/jpeg"
             }
-
-            val outputStream = ByteArrayOutputStream()
-            scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 80, outputStream)
-            val bytes = outputStream.toByteArray()
-            val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            "data:image/jpeg;base64,$base64"
+            Pair(rawBytes, mimeType)
         } catch (e: Throwable) {
-            Log.e(TAG, "Error encoding image to base64 for uri: $uriString", e)
+            Log.e(TAG, "Error reading raw image bytes for uri: $uriString", e)
             null
+        }
+    }
+
+    fun uriToBase64(context: Context, uriString: String?): String? {
+        if (uriString.isNullOrBlank()) return null
+        if (uriString.startsWith("data:image/") || uriString.startsWith("chunked_image:")) return uriString
+
+        return try {
+            val (rawBytes, mimeType) = readRawImageBytes(context, uriString) ?: return null
+            val base64 = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+            "data:$mimeType;base64,$base64"
+        } catch (e: Throwable) {
+            Log.e(TAG, "Error encoding original image to base64 for uri: $uriString", e)
+            null
+        }
+    }
+
+    suspend fun uploadOriginalImageToCloud(
+        context: Context,
+        userId: String,
+        uriString: String?,
+        entityKey: String
+    ): String {
+        if (uriString.isNullOrBlank()) return ""
+        if (uriString.startsWith("chunked_image:")) return uriString
+
+        val dataUri = if (uriString.startsWith("data:image/")) {
+            uriString
+        } else {
+            uriToBase64(context, uriString) ?: return uriString
+        }
+
+        val mimeType = dataUri.substringAfter("data:", "image/jpeg").substringBefore(";base64,", "image/jpeg")
+        val base64Part = dataUri.substringAfter("base64,", "")
+        if (base64Part.isEmpty()) return dataUri
+
+        // Nếu kích thước chuỗi Base64 <= 650,000 ký tự (~487 KB gốc), lưu trực tiếp trong document
+        val maxInlineChars = 650_000
+        if (base64Part.length <= maxInlineChars) {
+            return dataUri
+        }
+
+        // Nếu ảnh gốc có độ phân giải lớn (> 650 KB Base64), tự động chia thành các chunk lưu trên Firestore
+        // để giữ nguyên 100% chất lượng và độ sắc nét gốc mà không vượt giới hạn 1MB/document của Firestore
+        return try {
+            val hash = base64Part.hashCode().toUInt().toString(16)
+            val chunks = base64Part.chunked(maxInlineChars)
+            val chunksCol = firestore.collection("users").document(userId).collection("image_chunks")
+            for ((index, chunkData) in chunks.withIndex()) {
+                val chunkDocId = "${entityKey}_${hash}_$index"
+                chunksCol.document(chunkDocId).set(
+                    mapOf(
+                        "entityKey" to entityKey,
+                        "hash" to hash,
+                        "chunkIndex" to index,
+                        "totalChunks" to chunks.size,
+                        "data" to chunkData,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            "chunked_image:$entityKey:${chunks.size}:$mimeType:$hash"
+        } catch (e: Exception) {
+            Log.e(TAG, "Error uploading chunked original image for $entityKey", e)
+            dataUri
         }
     }
 
@@ -178,10 +259,27 @@ class FirestoreSyncManager(
         }
 
         return try {
+            val mimeType = dataString.substringAfter("data:", "image/jpeg").substringBefore(";base64,", "image/jpeg")
+            val ext = when {
+                mimeType.contains("png", ignoreCase = true) -> "png"
+                mimeType.contains("webp", ignoreCase = true) -> "webp"
+                else -> "jpg"
+            }
             val base64Part = dataString.substringAfter("base64,")
-            val imageBytes = Base64.decode(base64Part, Base64.DEFAULT)
+            val hash = base64Part.hashCode().toUInt().toString(16)
             val dir = File(context.filesDir, "synced_images").apply { if (!exists()) mkdirs() }
-            val file = File(dir, "${prefix}_$id.jpg")
+            val file = File(dir, "${prefix}_${id}_$hash.$ext")
+            if (file.exists() && file.length() > 0L) {
+                return Uri.fromFile(file).toString()
+            }
+
+            val imageBytes = Base64.decode(base64Part, Base64.DEFAULT)
+            // Xóa các bản lưu cũ của cùng đối tượng nếu có
+            dir.listFiles()?.forEach { existing ->
+                if (existing.name.startsWith("${prefix}_${id}_") || existing.name == "${prefix}_$id.jpg") {
+                    try { existing.delete() } catch (_: Exception) {}
+                }
+            }
             FileOutputStream(file).use { out ->
                 out.write(imageBytes)
                 out.flush()
@@ -191,6 +289,62 @@ class FirestoreSyncManager(
             Log.e(TAG, "Error saving base64 to local file for $prefix $id", e)
             null
         }
+    }
+
+    suspend fun resolveCloudImageToLocalUri(
+        context: Context,
+        userId: String,
+        dataString: String?,
+        prefix: String,
+        id: Int
+    ): String? {
+        if (dataString.isNullOrBlank()) return null
+        if (dataString.startsWith("chunked_image:")) {
+            return try {
+                // Format: chunked_image:<entityKey>:<totalChunks>:<mimeType>:<hash>
+                val parts = dataString.removePrefix("chunked_image:").split(":")
+                if (parts.size < 4) return null
+                val entityKey = parts[0]
+                val totalChunks = parts[1].toIntOrNull() ?: return null
+                val mimeType = parts[2]
+                val hash = parts[3]
+                val ext = when {
+                    mimeType.contains("png", ignoreCase = true) -> "png"
+                    mimeType.contains("webp", ignoreCase = true) -> "webp"
+                    else -> "jpg"
+                }
+
+                val dir = File(context.filesDir, "synced_images").apply { if (!exists()) mkdirs() }
+                val targetFile = File(dir, "${prefix}_${id}_$hash.$ext")
+                if (targetFile.exists() && targetFile.length() > 0L) {
+                    return Uri.fromFile(targetFile).toString()
+                }
+
+                val chunksCol = firestore.collection("users").document(userId).collection("image_chunks")
+                val sb = StringBuilder()
+                for (index in 0 until totalChunks) {
+                    val chunkDoc = chunksCol.document("${entityKey}_${hash}_$index").get().await()
+                    val chunkData = chunkDoc.getString("data") ?: return null
+                    sb.append(chunkData)
+                }
+
+                val imageBytes = Base64.decode(sb.toString(), Base64.DEFAULT)
+                dir.listFiles()?.forEach { existing ->
+                    if (existing.name.startsWith("${prefix}_${id}_") || existing.name == "${prefix}_$id.jpg") {
+                        try { existing.delete() } catch (_: Exception) {}
+                    }
+                }
+                FileOutputStream(targetFile).use { out ->
+                    out.write(imageBytes)
+                    out.flush()
+                }
+                Uri.fromFile(targetFile).toString()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error reassembling chunked original image for $prefix $id", e)
+                null
+            }
+        }
+        return base64ToLocalUri(context, dataString, prefix, id)
     }
 
     suspend fun pullAllDataFromCloud(userId: String) = withContext(Dispatchers.IO) {
@@ -231,6 +385,20 @@ class FirestoreSyncManager(
                         .apply()
                     onSettingsUpdated?.invoke(null, null, null, null, 0.0, 0.0)
                 }
+
+                val authDoc = userDoc.collection("settings").document("account_auth").get().await()
+                if (authDoc != null && authDoc.exists()) {
+                    val rawAvatar = authDoc.getString("avatarUrl")
+                    val resolvedAvatar = if (!rawAvatar.isNullOrBlank() && rawAvatar.startsWith("chunked_image:")) {
+                        resolveCloudImageToLocalUri(context, userId, rawAvatar, "avatar", 0) ?: rawAvatar
+                    } else rawAvatar
+                    val rawQr = authDoc.getString("qrCodeUrl")
+                    val resolvedQr = if (!rawQr.isNullOrBlank() && rawQr.startsWith("chunked_image:")) {
+                        resolveCloudImageToLocalUri(context, userId, rawQr, "qr", 0) ?: rawQr
+                    } else rawQr
+                    val authStoreName = authDoc.getString("storeName")
+                    onAccountAuthUpdated?.invoke(resolvedAvatar, resolvedQr, authStoreName)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Error fetching cloud settings", e)
             }
@@ -261,8 +429,9 @@ class FirestoreSyncManager(
             // 3. Products
             try {
                 val prodsSnap = userDoc.collection("products").get().await()
-                val cloudProds = prodsSnap.documents.mapNotNull { doc ->
-                    val id = doc.getLong("id")?.toInt() ?: doc.id.toIntOrNull() ?: return@mapNotNull null
+                val cloudProds = mutableListOf<Product>()
+                for (doc in prodsSnap.documents) {
+                    val id = doc.getLong("id")?.toInt() ?: doc.id.toIntOrNull() ?: continue
                     val name = doc.getString("name") ?: ""
                     val categoryId = doc.getLong("categoryId")?.toInt()
                     val importPrice = doc.getDouble("importPrice") ?: doc.getLong("importPrice")?.toDouble() ?: 0.0
@@ -270,18 +439,20 @@ class FirestoreSyncManager(
                     val trackInventory = doc.getBoolean("trackInventory") ?: true
                     val stockQuantity = doc.getLong("stockQuantity")?.toInt() ?: 0
                     val rawImageUri = doc.getString("imageUri").takeIf { !it.isNullOrBlank() }
-                    val imageUri = base64ToLocalUri(context, rawImageUri, "prod", id) ?: rawImageUri
+                    val imageUri = resolveCloudImageToLocalUri(context, userId, rawImageUri, "prod", id) ?: rawImageUri
                     val supplierName = doc.getString("supplierName") ?: ""
-                    Product(
-                        id = id,
-                        name = name,
-                        categoryId = categoryId,
-                        importPrice = importPrice,
-                        sellPrice = sellPrice,
-                        trackInventory = trackInventory,
-                        stockQuantity = stockQuantity,
-                        imageUri = imageUri,
-                        supplierName = supplierName
+                    cloudProds.add(
+                        Product(
+                            id = id,
+                            name = name,
+                            categoryId = categoryId,
+                            importPrice = importPrice,
+                            sellPrice = sellPrice,
+                            trackInventory = trackInventory,
+                            stockQuantity = stockQuantity,
+                            imageUri = imageUri,
+                            supplierName = supplierName
+                        )
                     )
                 }
                 isApplyingCloudSnapshot = true
@@ -372,7 +543,7 @@ class FirestoreSyncManager(
                     val totalAmount = doc.getDouble("totalAmount") ?: doc.getLong("totalAmount")?.toDouble() ?: 0.0
                     val isDraft = doc.getBoolean("isDraft") ?: false
                     val rawInvoiceImageUri = doc.getString("invoiceImageUri").takeIf { !it.isNullOrBlank() }
-                    val invoiceImageUri = base64ToLocalUri(context, rawInvoiceImageUri, "invoice", id) ?: rawInvoiceImageUri
+                    val invoiceImageUri = resolveCloudImageToLocalUri(context, userId, rawInvoiceImageUri, "invoice", id) ?: rawInvoiceImageUri
 
                     val cashPaid = doc.getDouble("cashPaid") ?: doc.getLong("cashPaid")?.toDouble()
                     cashPaid?.let { ordEditor.putFloat("import_order_cash_paid_$id", it.toFloat()) }
@@ -425,7 +596,8 @@ class FirestoreSyncManager(
                     "categories",
                     "invoices",
                     "debts",
-                    "backups"
+                    "backups",
+                    "image_chunks"
                 )
                 coroutineScope {
                     val jobs = mutableListOf<Deferred<Any?>>()
@@ -526,10 +698,10 @@ class FirestoreSyncManager(
                 ).await()
             }
 
-            // 2. Products migration (sync all products and convert local images to Base64)
+            // 2. Products migration (sync all products and convert local images to original lossless Base64/chunks)
             val localProds = db.productDao().getAllProductsList()
             for (prod in localProds) {
-                val imageBase64 = uriToBase64(context, prod.imageUri) ?: (prod.imageUri ?: "")
+                val imageBase64 = uploadOriginalImageToCloud(context, userId, prod.imageUri, "prod_${prod.id}")
                 userDoc.collection("products").document(prod.id.toString()).set(
                     mapOf(
                         "id" to prod.id,
@@ -607,7 +779,7 @@ class FirestoreSyncManager(
 
             for (order in localOrders) {
                 val ordItems = itemsByOrder[order.id] ?: emptyList()
-                val invoiceImageBase64 = uriToBase64(context, order.invoiceImageUri) ?: (order.invoiceImageUri ?: "")
+                val invoiceImageBase64 = uploadOriginalImageToCloud(context, userId, order.invoiceImageUri, "invoice_${order.id}")
                 val cashPaid = prefs.getFloat("import_order_cash_paid_${order.id}", 0f).toDouble()
                 val transferPaid = prefs.getFloat("import_order_transfer_paid_${order.id}", 0f).toDouble()
 
@@ -672,12 +844,16 @@ class FirestoreSyncManager(
             try {
                 val localAcc = com.example.ui.AccountAuthManager.getLocalAccountByUserId(context, userId)
                 if (localAcc != null) {
+                    val avatarCloud = uploadOriginalImageToCloud(context, userId, localAcc.avatarUrl, "avatar_$userId")
+                    val qrCloud = uploadOriginalImageToCloud(context, userId, localAcc.qrCodeUrl, "qr_$userId")
                     userDoc.collection("settings").document("account_auth").set(
                         mapOf(
                             "email" to localAcc.email,
                             "storeName" to localAcc.storeName,
                             "passwordHash" to localAcc.passwordHash,
                             "salt" to localAcc.salt,
+                            "avatarUrl" to avatarCloud,
+                            "qrCodeUrl" to qrCloud,
                             "userId" to userId,
                             "updatedAt" to FieldValue.serverTimestamp()
                         ),
@@ -720,15 +896,15 @@ class FirestoreSyncManager(
                 ).await()
             }
 
-            // 2. Products & All Product Images
+            // 2. Products & All Product Images (100% original resolution & sharpness)
             val localProds = db.productDao().getAllProductsList()
             val totalProds = localProds.size.coerceAtLeast(1)
             for ((idx, prod) in localProds.withIndex()) {
                 val pct = 0.15f + (idx.toFloat() / totalProds) * 0.30f
                 val hasImg = !prod.imageUri.isNullOrBlank()
-                val label = if (hasImg) "Đang tải ảnh & sản phẩm: ${prod.name}..." else "Đang đồng bộ sản phẩm: ${prod.name}..."
+                val label = if (hasImg) "Đang tải ảnh gốc & sản phẩm: ${prod.name}..." else "Đang đồng bộ sản phẩm: ${prod.name}..."
                 onProgress?.invoke(pct, label)
-                val imageBase64 = uriToBase64(context, prod.imageUri) ?: (prod.imageUri ?: "")
+                val imageBase64 = uploadOriginalImageToCloud(context, userId, prod.imageUri, "prod_${prod.id}")
                 userDoc.collection("products").document(prod.id.toString()).set(
                     mapOf(
                         "id" to prod.id,
@@ -801,7 +977,7 @@ class FirestoreSyncManager(
                 ).await()
             }
 
-            // 4. Import Orders & Invoice Images
+            // 4. Import Orders & Invoice Images (100% original resolution & sharpness)
             val localOrders = db.importOrderDao().getAllImportOrdersList()
             val localOrderItems = db.importOrderDao().getAllImportOrderItemsList()
             val itemsByOrder = localOrderItems.groupBy { it.importOrderId }
@@ -812,7 +988,7 @@ class FirestoreSyncManager(
                 val label = if (hasImg) "Đang tải ảnh hóa đơn gốc & đơn nhập #${order.id}..." else "Đang đồng bộ đơn nhập #${order.id}..."
                 onProgress?.invoke(pct, label)
                 val ordItems = itemsByOrder[order.id] ?: emptyList()
-                val invoiceImageBase64 = uriToBase64(context, order.invoiceImageUri) ?: (order.invoiceImageUri ?: "")
+                val invoiceImageBase64 = uploadOriginalImageToCloud(context, userId, order.invoiceImageUri, "invoice_${order.id}")
                 val cashPaid = prefs.getFloat("import_order_cash_paid_${order.id}", 0f).toDouble()
                 val transferPaid = prefs.getFloat("import_order_transfer_paid_${order.id}", 0f).toDouble()
 
@@ -870,12 +1046,16 @@ class FirestoreSyncManager(
             try {
                 val localAcc = com.example.ui.AccountAuthManager.getLocalAccountByUserId(context, userId)
                 if (localAcc != null) {
+                    val avatarCloud = uploadOriginalImageToCloud(context, userId, localAcc.avatarUrl, "avatar_$userId")
+                    val qrCloud = uploadOriginalImageToCloud(context, userId, localAcc.qrCodeUrl, "qr_$userId")
                     userDoc.collection("settings").document("account_auth").set(
                         mapOf(
                             "email" to localAcc.email,
                             "storeName" to localAcc.storeName,
                             "passwordHash" to localAcc.passwordHash,
                             "salt" to localAcc.salt,
+                            "avatarUrl" to avatarCloud,
+                            "qrCodeUrl" to qrCloud,
                             "userId" to userId,
                             "updatedAt" to FieldValue.serverTimestamp()
                         ),
@@ -958,8 +1138,9 @@ class FirestoreSyncManager(
             if (snapshot != null) {
                 updateSyncStatusFromSnapshot(snapshot.metadata.hasPendingWrites())
                 scope.launch(Dispatchers.IO) {
-                    val cloudProds = snapshot.documents.mapNotNull { doc ->
-                        val id = doc.getLong("id")?.toInt() ?: doc.id.toIntOrNull() ?: return@mapNotNull null
+                    val cloudProds = mutableListOf<Product>()
+                    for (doc in snapshot.documents) {
+                        val id = doc.getLong("id")?.toInt() ?: doc.id.toIntOrNull() ?: continue
                         val name = doc.getString("name") ?: ""
                         val categoryId = doc.getLong("categoryId")?.toInt()
                         val importPrice = doc.getDouble("importPrice") ?: doc.getLong("importPrice")?.toDouble() ?: 0.0
@@ -967,18 +1148,20 @@ class FirestoreSyncManager(
                         val trackInventory = doc.getBoolean("trackInventory") ?: true
                         val stockQuantity = doc.getLong("stockQuantity")?.toInt() ?: 0
                         val rawImageUri = doc.getString("imageUri").takeIf { !it.isNullOrBlank() }
-                        val imageUri = base64ToLocalUri(context, rawImageUri, "prod", id) ?: rawImageUri
+                        val imageUri = resolveCloudImageToLocalUri(context, userId, rawImageUri, "prod", id) ?: rawImageUri
                         val supplierName = doc.getString("supplierName") ?: ""
-                        Product(
-                            id = id,
-                            name = name,
-                            categoryId = categoryId,
-                            importPrice = importPrice,
-                            sellPrice = sellPrice,
-                            trackInventory = trackInventory,
-                            stockQuantity = stockQuantity,
-                            imageUri = imageUri,
-                            supplierName = supplierName
+                        cloudProds.add(
+                            Product(
+                                id = id,
+                                name = name,
+                                categoryId = categoryId,
+                                importPrice = importPrice,
+                                sellPrice = sellPrice,
+                                trackInventory = trackInventory,
+                                stockQuantity = stockQuantity,
+                                imageUri = imageUri,
+                                supplierName = supplierName
+                            )
                         )
                     }
                     if (cloudProds.isNotEmpty() || snapshot.documents.isEmpty()) {
@@ -1109,7 +1292,7 @@ class FirestoreSyncManager(
                         val totalAmount = doc.getDouble("totalAmount") ?: doc.getLong("totalAmount")?.toDouble() ?: 0.0
                         val isDraft = doc.getBoolean("isDraft") ?: false
                         val rawInvoiceImageUri = doc.getString("invoiceImageUri").takeIf { !it.isNullOrBlank() }
-                        val invoiceImageUri = base64ToLocalUri(context, rawInvoiceImageUri, "invoice", id) ?: rawInvoiceImageUri
+                        val invoiceImageUri = resolveCloudImageToLocalUri(context, userId, rawInvoiceImageUri, "invoice", id) ?: rawInvoiceImageUri
 
                         val cashPaid = doc.getDouble("cashPaid") ?: doc.getLong("cashPaid")?.toDouble()
                         cashPaid?.let { ordEditor.putFloat("import_order_cash_paid_$id", it.toFloat()) }
@@ -1212,6 +1395,30 @@ class FirestoreSyncManager(
             }
         }
         listeners.add(setReg)
+
+        // 6. Account Auth (avatarUrl, qrCodeUrl, storeName) listener
+        val authReg = userDoc.collection("settings").document("account_auth").addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                Log.e(TAG, "Error in account_auth listener", error)
+                return@addSnapshotListener
+            }
+            if (snapshot != null && snapshot.exists()) {
+                updateSyncStatusFromSnapshot(snapshot.metadata.hasPendingWrites())
+                val rawAvatar = snapshot.getString("avatarUrl")
+                val rawQr = snapshot.getString("qrCodeUrl")
+                val authStoreName = snapshot.getString("storeName")
+                scope.launch(Dispatchers.IO) {
+                    val resolvedAvatar = if (!rawAvatar.isNullOrBlank() && rawAvatar.startsWith("chunked_image:")) {
+                        resolveCloudImageToLocalUri(context, userId, rawAvatar, "avatar", 0) ?: rawAvatar
+                    } else rawAvatar
+                    val resolvedQr = if (!rawQr.isNullOrBlank() && rawQr.startsWith("chunked_image:")) {
+                        resolveCloudImageToLocalUri(context, userId, rawQr, "qr", 0) ?: rawQr
+                    } else rawQr
+                    onAccountAuthUpdated?.invoke(resolvedAvatar, resolvedQr, authStoreName)
+                }
+            }
+        }
+        listeners.add(authReg)
     }
 
     private fun updateSyncStatusFromSnapshot(hasPendingWrites: Boolean) {
@@ -1246,7 +1453,7 @@ class FirestoreSyncManager(
         markSyncOperationStart()
         scope.launch {
             try {
-                val cloudImage = uriToBase64(context, product.imageUri) ?: (product.imageUri ?: "")
+                val cloudImage = uploadOriginalImageToCloud(context, uid, product.imageUri, "prod_${product.id}")
                 firestore.collection("users").document(uid)
                     .collection("products").document(product.id.toString())
                     .set(
@@ -1432,7 +1639,7 @@ class FirestoreSyncManager(
                 val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
                 val cashPaid = prefs.getFloat("import_order_cash_paid_${order.id}", 0f).toDouble()
                 val transferPaid = prefs.getFloat("import_order_transfer_paid_${order.id}", 0f).toDouble()
-                val cloudInvoiceImage = uriToBase64(context, order.invoiceImageUri) ?: (order.invoiceImageUri ?: "")
+                val cloudInvoiceImage = uploadOriginalImageToCloud(context, uid, order.invoiceImageUri, "invoice_${order.id}")
                 firestore.collection("users").document(uid)
                     .collection("importOrders").document(order.id.toString())
                     .set(
@@ -1534,6 +1741,8 @@ class FirestoreSyncManager(
                 invs.documents.forEach { try { it.reference.delete().await() } catch (_: Exception) {} }
                 val ords = userDoc.collection("importOrders").get().await()
                 ords.documents.forEach { try { it.reference.delete().await() } catch (_: Exception) {} }
+                val chunks = userDoc.collection("image_chunks").get().await()
+                chunks.documents.forEach { try { it.reference.delete().await() } catch (_: Exception) {} }
                 userDoc.collection("settings").document("general").set(
                     mapOf(
                         "manualCashAdjustment" to 0.0,

@@ -34,9 +34,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.asImageBitmap
@@ -88,7 +91,8 @@ fun UserAvatarView(
             modifier = modifier
                 .size(size)
                 .clip(CircleShape),
-            contentScale = ContentScale.Crop
+            contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.High
         )
         return
     }
@@ -112,41 +116,60 @@ fun UserAvatarView(
         return
     }
 
-    if (avatarUrl.startsWith("data:image/") || avatarUrl.startsWith("data:application/")) {
-        val decodedBitmap = remember(avatarUrl) {
-            try {
-                val base64Part = avatarUrl.substringAfter("base64,")
-                val bytes = Base64.decode(base64Part, Base64.DEFAULT)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            } catch (e: Exception) {
-                null
-            }
-        }
-
-        if (decodedBitmap != null) {
-            androidx.compose.foundation.Image(
-                bitmap = decodedBitmap.asImageBitmap(),
-                contentDescription = "Avatar",
-                modifier = modifier
-                    .size(size)
-                    .clip(CircleShape),
-                contentScale = ContentScale.Crop
-            )
-        } else {
-            Surface(
-                modifier = modifier
-                    .size(size)
-                    .clip(CircleShape),
-                color = MaterialTheme.colorScheme.primaryContainer
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.AccountCircle,
-                        contentDescription = "Avatar",
-                        modifier = Modifier.size(size * 0.78f),
-                        tint = MaterialTheme.colorScheme.primary
-                    )
+    val decodedLocalOrBase64Bitmap = remember(avatarUrl) {
+        try {
+            when {
+                avatarUrl.startsWith("data:image/") || avatarUrl.startsWith("data:application/") -> {
+                    val base64Part = avatarUrl.substringAfter("base64,")
+                    val bytes = Base64.decode(base64Part, Base64.DEFAULT)
+                    val opts = BitmapFactory.Options().apply {
+                        inScaled = false
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
                 }
+                avatarUrl.startsWith("file://") -> {
+                    val path = Uri.parse(avatarUrl).path ?: avatarUrl.removePrefix("file://")
+                    val file = File(path)
+                    if (file.exists()) {
+                        val opts = BitmapFactory.Options().apply {
+                            inScaled = false
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        BitmapFactory.decodeFile(file.absolutePath, opts)
+                    } else null
+                }
+                else -> null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    if (decodedLocalOrBase64Bitmap != null) {
+        androidx.compose.foundation.Image(
+            bitmap = decodedLocalOrBase64Bitmap.asImageBitmap(),
+            contentDescription = "Avatar",
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape),
+            contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.High
+        )
+    } else if (avatarUrl.startsWith("data:image/") || avatarUrl.startsWith("data:application/")) {
+        Surface(
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape),
+            color = MaterialTheme.colorScheme.primaryContainer
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.AccountCircle,
+                    contentDescription = "Avatar",
+                    modifier = Modifier.size(size * 0.78f),
+                    tint = MaterialTheme.colorScheme.primary
+                )
             }
         }
     } else {
@@ -156,7 +179,242 @@ fun UserAvatarView(
             modifier = modifier
                 .size(size)
                 .clip(CircleShape),
-            contentScale = ContentScale.Crop
+            contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.High
+        )
+    }
+}
+
+/**
+ * Hiển thị ảnh mã QR nhận tiền tỉ lệ 1:1 với độ phân giải gốc siêu sắc nét (FilterQuality.High, không nén)
+ */
+@Composable
+fun UserQrCodeView(
+    qrCodeUrl: String?,
+    modifier: Modifier = Modifier,
+    size: Dp = 108.dp,
+    qrBitmap: Bitmap? = null
+) {
+    val shape = RoundedCornerShape(12.dp)
+    if (qrBitmap != null) {
+        androidx.compose.foundation.Image(
+            bitmap = qrBitmap.asImageBitmap(),
+            contentDescription = "Mã QR nhận tiền".t(),
+            modifier = modifier
+                .size(size)
+                .clip(shape)
+                .background(Color.White),
+            contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.High
+        )
+        return
+    }
+
+    if (qrCodeUrl.isNullOrBlank()) {
+        Surface(
+            modifier = modifier
+                .size(size)
+                .clip(shape),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.QrCode2,
+                    contentDescription = "Mã QR nhận tiền".t(),
+                    modifier = Modifier.size(size * 0.42f),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = "Chưa có mã QR".t(),
+                    fontSize = 10.sp,
+                    lineHeight = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+        return
+    }
+
+    val decodedBitmap = remember(qrCodeUrl) {
+        try {
+            when {
+                qrCodeUrl.startsWith("data:image/") || qrCodeUrl.startsWith("data:application/") -> {
+                    val base64Part = qrCodeUrl.substringAfter("base64,")
+                    val bytes = Base64.decode(base64Part, Base64.DEFAULT)
+                    val opts = BitmapFactory.Options().apply {
+                        inScaled = false
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                }
+                qrCodeUrl.startsWith("file://") -> {
+                    val path = Uri.parse(qrCodeUrl).path ?: qrCodeUrl.removePrefix("file://")
+                    val file = File(path)
+                    if (file.exists()) {
+                        val opts = BitmapFactory.Options().apply {
+                            inScaled = false
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        BitmapFactory.decodeFile(file.absolutePath, opts)
+                    } else null
+                }
+                else -> null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    if (decodedBitmap != null) {
+        androidx.compose.foundation.Image(
+            bitmap = decodedBitmap.asImageBitmap(),
+            contentDescription = "Mã QR nhận tiền".t(),
+            modifier = modifier
+                .size(size)
+                .clip(shape)
+                .background(Color.White),
+            contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.High
+        )
+    } else if (qrCodeUrl.startsWith("data:image/") || qrCodeUrl.startsWith("data:application/")) {
+        Surface(
+            modifier = modifier
+                .size(size)
+                .clip(shape),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.QrCode2,
+                    contentDescription = "Mã QR nhận tiền".t(),
+                    modifier = Modifier.size(size * 0.5f),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    } else {
+        AsyncImage(
+            model = qrCodeUrl,
+            contentDescription = "Mã QR nhận tiền".t(),
+            modifier = modifier
+                .size(size)
+                .clip(shape)
+                .background(Color.White),
+            contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.High
+        )
+    }
+}
+
+/**
+ * Hiển thị hình mã QR của tài khoản tại chi tiết đơn hàng khách hàng (kích thước bằng 2 dòng chữ Đơn# và Khách hàng:)
+ */
+@Composable
+fun CustomerOrderQrBadge(
+    qrCodeUrl: String?,
+    modifier: Modifier = Modifier,
+    size: Dp = 48.dp
+) {
+    val shape = RoundedCornerShape(5.dp)
+    if (qrCodeUrl.isNullOrBlank()) {
+        Surface(
+            modifier = modifier
+                .size(size)
+                .clip(shape)
+                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f), shape),
+            color = Color.White
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.QrCode2,
+                    contentDescription = "mã QR chuyển tiền".t(),
+                    modifier = Modifier.size(size * 0.78f),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+        return
+    }
+
+    val decodedBitmap = remember(qrCodeUrl) {
+        try {
+            when {
+                qrCodeUrl.startsWith("data:image/") || qrCodeUrl.startsWith("data:application/") -> {
+                    val base64Part = qrCodeUrl.substringAfter("base64,")
+                    val bytes = Base64.decode(base64Part, Base64.DEFAULT)
+                    val opts = BitmapFactory.Options().apply {
+                        inScaled = false
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                }
+                qrCodeUrl.startsWith("file://") -> {
+                    val path = Uri.parse(qrCodeUrl).path ?: qrCodeUrl.removePrefix("file://")
+                    val file = File(path)
+                    if (file.exists()) {
+                        val opts = BitmapFactory.Options().apply {
+                            inScaled = false
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        }
+                        BitmapFactory.decodeFile(file.absolutePath, opts)
+                    } else null
+                }
+                else -> null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    if (decodedBitmap != null) {
+        androidx.compose.foundation.Image(
+            bitmap = decodedBitmap.asImageBitmap(),
+            contentDescription = "mã QR chuyển tiền".t(),
+            modifier = modifier
+                .size(size)
+                .clip(shape)
+                .background(Color.White)
+                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), shape),
+            contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.High
+        )
+    } else if (qrCodeUrl.startsWith("data:image/") || qrCodeUrl.startsWith("data:application/")) {
+        Surface(
+            modifier = modifier
+                .size(size)
+                .clip(shape)
+                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f), shape),
+            color = Color.White
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.QrCode2,
+                    contentDescription = "mã QR chuyển tiền".t(),
+                    modifier = Modifier.size(size * 0.78f),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    } else {
+        AsyncImage(
+            model = qrCodeUrl,
+            contentDescription = "mã QR chuyển tiền".t(),
+            modifier = modifier
+                .size(size)
+                .clip(shape)
+                .background(Color.White)
+                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), shape),
+            contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.High
         )
     }
 }
@@ -175,6 +433,8 @@ fun AccountSettingsScreen(
     var storeNameInput by remember(account) { mutableStateOf(account.storeName) }
     var pendingAvatarBase64 by remember { mutableStateOf<String?>(null) }
     var pendingAvatarBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var pendingQrBase64 by remember { mutableStateOf<String?>(null) }
+    var pendingQrBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     // Password change states
     var oldPasswordInput by remember { mutableStateOf("") }
@@ -188,6 +448,9 @@ fun AccountSettingsScreen(
     // Dialog & navigation states
     var showCropDialog by remember { mutableStateOf(false) }
     var pickedImageUri by remember { mutableStateOf<Uri?>(null) }
+    var showQrCropDialog by remember { mutableStateOf(false) }
+    var pickedQrImageUri by remember { mutableStateOf<Uri?>(null) }
+    var showDeleteQrConfirmDialog by remember { mutableStateOf(false) }
     var showForgotPasswordFlow by remember { mutableStateOf(false) }
     var showDeleteVerifyDialog by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
@@ -197,13 +460,23 @@ fun AccountSettingsScreen(
     var isSaving by remember { mutableStateOf(false) }
     var isDeleting by remember { mutableStateOf(false) }
 
-    // Photo picker launcher (standard zero-permission Android Photo Picker)
+    // Photo picker launcher for Avatar (standard zero-permission Android Photo Picker)
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
             pickedImageUri = uri
             showCropDialog = true
+        }
+    }
+
+    // Photo picker launcher for Payment QR Code
+    val qrPhotoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            pickedQrImageUri = uri
+            showQrCropDialog = true
         }
     }
 
@@ -257,9 +530,10 @@ fun AccountSettingsScreen(
                 color = MaterialTheme.colorScheme.surface
             ) {
                 val hasAvatarChange = pendingAvatarBase64 != null
+                val hasQrChange = pendingQrBase64 != null
                 val hasNameChange = storeNameInput.trim() != account.storeName.trim()
                 val hasPasswordChange = newPasswordInput.isNotBlank() || oldPasswordInput.isNotBlank()
-                val hasAnyChange = hasAvatarChange || hasNameChange || hasPasswordChange
+                val hasAnyChange = hasAvatarChange || hasQrChange || hasNameChange || hasPasswordChange
 
                 Box(
                     modifier = Modifier
@@ -297,6 +571,7 @@ fun AccountSettingsScreen(
                                 context = context,
                                 newStoreName = if (hasNameChange) storeNameInput.trim() else null,
                                 newAvatarUrl = pendingAvatarBase64,
+                                newQrCodeUrl = pendingQrBase64,
                                 newPassword = if (hasPasswordChange) newPasswordInput else null
                             ) { success, err ->
                                 isSaving = false
@@ -312,6 +587,8 @@ fun AccountSettingsScreen(
                                     confirmPasswordInput = ""
                                     pendingAvatarBase64 = null
                                     pendingAvatarBitmap = null
+                                    pendingQrBase64 = null
+                                    pendingQrBitmap = null
                                     onClose()
                                 } else {
                                     Toast.makeText(
@@ -504,6 +781,159 @@ fun AccountSettingsScreen(
                             .testTag("store_name_input"),
                         shape = RoundedCornerShape(12.dp)
                     )
+                }
+            }
+
+            // 2.5. PHẦN THÊM MÃ QR NHẬN TIỀN (Nằm giữa Thông tin tài khoản và Đổi mật khẩu - thu gọn 40%)
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("payment_qr_section")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    val activeQrCode = pendingQrBase64 ?: account.qrCodeUrl
+                    val hasQrImage = activeQrCode.isNotBlank() || pendingQrBitmap != null
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Thêm mã QR nhận tiền".t(),
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+
+                        if (hasQrImage) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = Color(0xFFFEE2E2),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFECACA)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable {
+                                        showDeleteQrConfirmDialog = true
+                                    }
+                                    .testTag("delete_qr_code_button")
+                            ) {
+                                Text(
+                                    text = "Xóa mã".t(),
+                                    color = Color(0xFFDC2626),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Box(
+                        contentAlignment = Alignment.BottomEnd,
+                        modifier = Modifier.size(108.dp)
+                    ) {
+                        UserQrCodeView(
+                            qrCodeUrl = activeQrCode,
+                            qrBitmap = pendingQrBitmap,
+                            size = 108.dp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp))
+                                .clickable {
+                                    qrPhotoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                        )
+
+                        // Camera change icon badge
+                        IconButton(
+                            onClick = {
+                                qrPhotoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            modifier = Modifier
+                                .offset(x = 4.dp, y = 4.dp)
+                                .size(28.dp)
+                                .shadow(3.dp, CircleShape)
+                                .background(MaterialTheme.colorScheme.primary, CircleShape)
+                                .testTag("pick_qr_code_badge_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CameraAlt,
+                                contentDescription = "Thêm mã QR nhận tiền".t(),
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    TextButton(
+                        onClick = {
+                            qrPhotoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .height(32.dp)
+                            .testTag("pick_qr_code_text_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PhotoLibrary,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = when {
+                                pendingQrBitmap != null -> "Chọn lại ảnh khác".t()
+                                activeQrCode.isNotBlank() -> "Đổi mã QR nhận tiền".t()
+                                else -> "Thêm mã QR nhận tiền".t()
+                            },
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    if (pendingQrBitmap != null) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Đã chỉnh sửa ảnh (Nhấn 'Lưu thay đổi' để cập nhật)".t(),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -712,10 +1142,11 @@ fun AccountSettingsScreen(
         }
     }
 
-    // DIALOG 1: Cắt & Chỉnh sửa ảnh (1:1, Khung tròn mờ, Zoom to nhỏ tức thì)
+    // DIALOG 1A: Cắt & Chỉnh sửa ảnh đại diện (1:1, Khung tròn mờ, Zoom to nhỏ tức thì)
     if (showCropDialog && pickedImageUri != null) {
         AvatarCropDialog(
             imageUri = pickedImageUri!!,
+            isQrCode = false,
             onDismiss = {
                 showCropDialog = false
                 pickedImageUri = null
@@ -726,6 +1157,83 @@ fun AccountSettingsScreen(
                 showCropDialog = false
                 pickedImageUri = null
                 Toast.makeText(context, "Đã chọn và cắt ảnh đại diện thành công".t(), Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    // DIALOG 1B: Cắt & Chỉnh sửa mã QR nhận tiền (Tỉ lệ khung 1:1 siêu sắc nét, giữ nguyên chất lượng gốc)
+    if (showQrCropDialog && pickedQrImageUri != null) {
+        AvatarCropDialog(
+            imageUri = pickedQrImageUri!!,
+            isQrCode = true,
+            onDismiss = {
+                showQrCropDialog = false
+                pickedQrImageUri = null
+            },
+            onCropConfirmed = { result ->
+                pendingQrBitmap = result.bitmap
+                pendingQrBase64 = result.base64DataUri
+                showQrCropDialog = false
+                pickedQrImageUri = null
+                Toast.makeText(context, "Đã chọn và căn chỉnh mã QR thành công".t(), Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    // DIALOG 1C: Xác nhận xóa mã QR nhận tiền
+    if (showDeleteQrConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteQrConfirmDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.DeleteOutline,
+                    contentDescription = null,
+                    tint = Color(0xFFDC2626),
+                    modifier = Modifier.size(32.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = "Xác nhận xóa mã QR".t(),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp,
+                    textAlign = TextAlign.Center
+                )
+            },
+            text = {
+                Text(
+                    text = "Bạn có chắc chắn muốn xóa mã QR nhận tiền khỏi tài khoản không?".t(),
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteQrConfirmDialog = false
+                        pendingQrBitmap = null
+                        pendingQrBase64 = null
+                        viewModel.updateCurrentAccountProfile(
+                            context = context,
+                            newQrCodeUrl = ""
+                        ) { _, _ ->
+                            Toast.makeText(context, "Đã xóa mã QR nhận tiền!".t(), Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                    modifier = Modifier.testTag("confirm_delete_qr_code_button")
+                ) {
+                    Text("Xác nhận".t(), fontWeight = FontWeight.Bold, color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDeleteQrConfirmDialog = false },
+                    modifier = Modifier.testTag("cancel_delete_qr_code_button")
+                ) {
+                    Text("Hủy".t())
+                }
             }
         )
     }
@@ -956,6 +1464,7 @@ private fun PasswordRequirementChip(label: String, satisfied: Boolean) {
 @Composable
 fun AvatarCropDialog(
     imageUri: Uri,
+    isQrCode: Boolean = false,
     onDismiss: () -> Unit,
     onCropConfirmed: (CroppedAvatarResult) -> Unit
 ) {
@@ -967,17 +1476,20 @@ fun AvatarCropDialog(
     var viewportPx by remember { mutableFloatStateOf(0f) }
     var isLoadingImage by remember { mutableStateOf(true) }
 
+    val minZoom = if (isQrCode) 0.5f else 1.0f
+    val maxZoom = if (isQrCode) 5.0f else 4.0f
+
     LaunchedEffect(imageUri) {
         isLoadingImage = true
         withContext(Dispatchers.IO) {
             try {
-                // Đọc kích thước trước để downsample nếu ảnh điện thoại quá lớn (>2048px)
+                // Đọc kích thước trước, giữ nguyên tối đa độ phân giải gốc (lên tới 6144px) để ảnh siêu rõ nét
                 val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 context.contentResolver.openInputStream(imageUri)?.use { stream ->
                     BitmapFactory.decodeStream(stream, null, boundsOptions)
                 }
 
-                val maxDimension = 2048
+                val maxDimension = 6144
                 var sampleSize = 1
                 while (boundsOptions.outWidth / sampleSize > maxDimension || boundsOptions.outHeight / sampleSize > maxDimension) {
                     sampleSize *= 2
@@ -985,6 +1497,7 @@ fun AvatarCropDialog(
 
                 val decodeOptions = BitmapFactory.Options().apply {
                     inSampleSize = sampleSize
+                    inScaled = false
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
 
@@ -1047,7 +1560,7 @@ fun AvatarCropDialog(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "Chỉnh sửa ảnh đại diện".t(),
+                    text = if (isQrCode) "Chỉnh sửa mã QR nhận tiền".t() else "Chỉnh sửa ảnh đại diện".t(),
                     fontWeight = FontWeight.Bold,
                     fontSize = 17.sp,
                     color = MaterialTheme.colorScheme.onSurface
@@ -1062,19 +1575,19 @@ fun AvatarCropDialog(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // VIEWPORT TỈ LỆ 1:1 VỚI KHUNG TRÒN MỜ (TRANSLUCENT CIRCULAR MASK)
+                // VIEWPORT TỈ LỆ 1:1
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(1f)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF1E1E1E))
+                        .background(if (isQrCode) Color(0xFF141414) else Color(0xFF1E1E1E))
                         .onGloballyPositioned { coords ->
                             viewportPx = coords.size.width.toFloat()
                         }
-                        .pointerInput(Unit) {
+                        .pointerInput(isQrCode) {
                             detectTransformGestures { _, pan, zoom, _ ->
-                                scale = (scale * zoom).coerceIn(1.0f, 4.0f)
+                                scale = (scale * zoom).coerceIn(minZoom, maxZoom)
                                 offset += pan
                             }
                         },
@@ -1082,10 +1595,10 @@ fun AvatarCropDialog(
                 ) {
                     val bmp = sourceBitmap
                     if (bmp != null) {
-                        // Render ảnh với graphicsLayer để phóng to thu nhỏ, xoay và kéo thả theo thời gian thực
+                        // Render ảnh với graphicsLayer & FilterQuality.High để giữ độ sắc nét tối đa khi căn chỉnh
                         androidx.compose.foundation.Image(
                             bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Chỉnh sửa avatar".t(),
+                            contentDescription = if (isQrCode) "Chỉnh sửa mã QR nhận tiền".t() else "Chỉnh sửa avatar".t(),
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
@@ -1095,31 +1608,77 @@ fun AvatarCropDialog(
                                     translationY = offset.y
                                     rotationZ = rotationDegrees
                                 },
-                            contentScale = ContentScale.Fit
+                            contentScale = ContentScale.Fit,
+                            filterQuality = FilterQuality.High
                         )
 
-                        // Khung tròn mờ: che mờ phần ngoài hình tròn (dim mask)
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val w = size.width
-                            val h = size.height
-                            val radius = (minOf(w, h) / 2f) - 6f
-                            val center = Offset(w / 2f, h / 2f)
+                        if (isQrCode) {
+                            // Khung 1:1 vuông sắc nét cho Mã QR nhận tiền (giữ trọn vẹn 4 góc mã QR)
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val w = size.width
+                                val h = size.height
+                                val strokePx = 2.dp.toPx()
+                                val cornerLen = 26.dp.toPx()
+                                val cornerStroke = 3.5.dp.toPx()
 
-                            val maskPath = Path().apply {
-                                fillType = PathFillType.EvenOdd
-                                addRect(Rect(0f, 0f, w, h))
-                                addOval(Rect(center = center, radius = radius))
+                                // Lưới căn chỉnh 3x3 mảnh giúp căn giữa mã QR chuẩn xác
+                                val thirdW = w / 3f
+                                val thirdH = h / 3f
+                                val gridColor = Color.White.copy(alpha = 0.28f)
+                                drawLine(gridColor, Offset(thirdW, 0f), Offset(thirdW, h), strokeWidth = 1.dp.toPx())
+                                drawLine(gridColor, Offset(thirdW * 2f, 0f), Offset(thirdW * 2f, h), strokeWidth = 1.dp.toPx())
+                                drawLine(gridColor, Offset(0f, thirdH), Offset(w, thirdH), strokeWidth = 1.dp.toPx())
+                                drawLine(gridColor, Offset(0f, thirdH * 2f), Offset(w, thirdH * 2f), strokeWidth = 1.dp.toPx())
+
+                                // Viền khung 1:1
+                                drawRoundRect(
+                                    color = Color.White.copy(alpha = 0.92f),
+                                    topLeft = Offset(strokePx / 2f, strokePx / 2f),
+                                    size = Size(w - strokePx, h - strokePx),
+                                    cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx()),
+                                    style = Stroke(width = strokePx)
+                                )
+
+                                // 4 góc định vị khung 1:1
+                                val inset = 6.dp.toPx()
+                                val accentColor = Color(0xFF38BDF8)
+                                // Góc trên-trái
+                                drawLine(accentColor, Offset(inset, inset), Offset(inset + cornerLen, inset), cornerStroke)
+                                drawLine(accentColor, Offset(inset, inset), Offset(inset, inset + cornerLen), cornerStroke)
+                                // Góc trên-phải
+                                drawLine(accentColor, Offset(w - inset, inset), Offset(w - inset - cornerLen, inset), cornerStroke)
+                                drawLine(accentColor, Offset(w - inset, inset), Offset(w - inset, inset + cornerLen), cornerStroke)
+                                // Góc dưới-trái
+                                drawLine(accentColor, Offset(inset, h - inset), Offset(inset + cornerLen, h - inset), cornerStroke)
+                                drawLine(accentColor, Offset(inset, h - inset), Offset(inset, h - inset - cornerLen), cornerStroke)
+                                // Góc dưới-phải
+                                drawLine(accentColor, Offset(w - inset, h - inset), Offset(w - inset - cornerLen, h - inset), cornerStroke)
+                                drawLine(accentColor, Offset(w - inset, h - inset), Offset(w - inset, h - inset - cornerLen), cornerStroke)
                             }
-                            // Lớp phủ mờ 60% ở ngoài hình tròn
-                            drawPath(maskPath, color = Color.Black.copy(alpha = 0.60f))
+                        } else {
+                            // Khung tròn mờ cho ảnh đại diện: che mờ phần ngoài hình tròn (dim mask)
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val w = size.width
+                                val h = size.height
+                                val radius = (minOf(w, h) / 2f) - 6f
+                                val center = Offset(w / 2f, h / 2f)
 
-                            // Vòng tròn viền hướng dẫn
-                            drawCircle(
-                                color = Color.White.copy(alpha = 0.90f),
-                                radius = radius,
-                                center = center,
-                                style = Stroke(width = 2.dp.toPx())
-                            )
+                                val maskPath = Path().apply {
+                                    fillType = PathFillType.EvenOdd
+                                    addRect(Rect(0f, 0f, w, h))
+                                    addOval(Rect(center = center, radius = radius))
+                                }
+                                // Lớp phủ mờ 60% ở ngoài hình tròn
+                                drawPath(maskPath, color = Color.Black.copy(alpha = 0.60f))
+
+                                // Vòng tròn viền hướng dẫn
+                                drawCircle(
+                                    color = Color.White.copy(alpha = 0.90f),
+                                    radius = radius,
+                                    center = center,
+                                    style = Stroke(width = 2.dp.toPx())
+                                )
+                            }
                         }
                     } else if (isLoadingImage) {
                         CircularProgressIndicator(
@@ -1143,7 +1702,7 @@ fun AvatarCropDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
-                        onClick = { scale = (scale - 0.25f).coerceAtLeast(1.0f) },
+                        onClick = { scale = (scale - 0.25f).coerceAtLeast(minZoom) },
                         modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
@@ -1155,9 +1714,9 @@ fun AvatarCropDialog(
                     }
 
                     Slider(
-                        value = scale,
+                        value = scale.coerceIn(minZoom, maxZoom),
                         onValueChange = { newScale -> scale = newScale },
-                        valueRange = 1.0f..4.0f,
+                        valueRange = minZoom..maxZoom,
                         modifier = Modifier
                             .weight(1f)
                             .padding(horizontal = 2.dp)
@@ -1165,7 +1724,7 @@ fun AvatarCropDialog(
                     )
 
                     IconButton(
-                        onClick = { scale = (scale + 0.25f).coerceAtMost(4.0f) },
+                        onClick = { scale = (scale + 0.25f).coerceAtMost(maxZoom) },
                         modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
@@ -1255,7 +1814,7 @@ fun AvatarCropDialog(
                                 offsetY = offset.y,
                                 rotationDegrees = rotationDegrees,
                                 viewSizePx = viewDim,
-                                outputDim = 300
+                                isQrCode = isQrCode
                             )
                             onCropConfirmed(result)
                         },
@@ -1274,7 +1833,7 @@ fun AvatarCropDialog(
 }
 
 /**
- * Cắt và nén bitmap theo thông số biến đổi thành Bitmap hiển thị ngay và Data URI Base64 cho Cloud Firestore
+ * Cắt bitmap theo thông số biến đổi với chất lượng 100% nguyên bản siêu rõ nét (Lossless PNG / ARGB_8888)
  */
 private fun cropBitmapToSquare(
     context: Context,
@@ -1284,11 +1843,23 @@ private fun cropBitmapToSquare(
     offsetY: Float,
     rotationDegrees: Float = 0f,
     viewSizePx: Float,
-    outputDim: Int = 300
+    isQrCode: Boolean = false
 ): CroppedAvatarResult {
+    // Tính toán độ phân giải gốc của vùng cắt để giữ nguyên 100% chi tiết điểm ảnh (lên tới 2560x2560 cho mã QR)
+    val rawVisiblePx = (maxOf(source.width, source.height) / scale.coerceAtLeast(0.5f)).toInt()
+    val outputDim = if (isQrCode) {
+        rawVisiblePx.coerceIn(1600, 2560)
+    } else {
+        rawVisiblePx.coerceIn(1024, 2048)
+    }
+
     val output = Bitmap.createBitmap(outputDim, outputDim, Bitmap.Config.ARGB_8888)
     val canvas = android.graphics.Canvas(output)
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    if (isQrCode) {
+        // Phủ nền trắng chuẩn để các file mã QR PNG trong suốt luôn có độ tương phản cao nhất, không bị đen nền
+        canvas.drawColor(android.graphics.Color.WHITE)
+    }
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
     val viewDim = if (viewSizePx > 0f) viewSizePx else 600f
     val fitScale = minOf(viewDim / source.width, viewDim / source.height)
@@ -1304,25 +1875,36 @@ private fun cropBitmapToSquare(
 
     canvas.drawBitmap(source, matrix, paint)
 
-    // 1. Lưu file ảnh cục bộ
-    val avatarDir = File(context.filesDir, "avatars").apply { if (!exists()) mkdirs() }
-    val avatarFile = File(avatarDir, "avatar_${System.currentTimeMillis()}.jpg")
+    // 1. Lưu file ảnh cục bộ bằng định dạng PNG Lossless (không nén suy hao, giữ nguyên 100% độ sắc nét)
+    val folderName = if (isQrCode) "qrcodes" else "avatars"
+    val filePrefix = if (isQrCode) "qr" else "avatar"
+    val targetDir = File(context.filesDir, folderName).apply { if (!exists()) mkdirs() }
+    val targetFile = File(targetDir, "${filePrefix}_${System.currentTimeMillis()}.png")
+    val pngStream = ByteArrayOutputStream()
+    output.compress(Bitmap.CompressFormat.PNG, 100, pngStream)
+    val pngBytes = pngStream.toByteArray()
+
     try {
-        FileOutputStream(avatarFile).use { out ->
-            output.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        FileOutputStream(targetFile).use { out ->
+            out.write(pngBytes)
+            out.flush()
         }
     } catch (_: Exception) {}
-    val localUri = Uri.fromFile(avatarFile).toString()
+    val localUri = Uri.fromFile(targetFile).toString()
 
-    // 2. Mã hóa chuỗi Data URI Base64 để đồng bộ Firestore
-    val stream = ByteArrayOutputStream()
-    output.compress(Bitmap.CompressFormat.JPEG, 85, stream)
-    val base64Bytes = stream.toByteArray()
-    val base64String = "data:image/jpeg;base64," + Base64.encodeToString(base64Bytes, Base64.NO_WRAP)
+    // 2. Tạo chuỗi dữ liệu để lưu trữ & đồng bộ đám mây:
+    // Nếu chuỗi PNG Lossless Base64 <= 650,000 ký tự thì lưu trực tiếp PNG Lossless;
+    // nếu ảnh chụp có dung lượng lớn hơn, truyền localUri để FirestoreSyncManager tự động chia chunk 100% Lossless PNG!
+    val pngBase64 = Base64.encodeToString(pngBytes, Base64.NO_WRAP)
+    val cloudOrLocalValue = if (pngBase64.length <= 650_000) {
+        "data:image/png;base64,$pngBase64"
+    } else {
+        localUri
+    }
 
     return CroppedAvatarResult(
         bitmap = output,
         localUri = localUri,
-        base64DataUri = base64String
+        base64DataUri = cloudOrLocalValue
     )
 }

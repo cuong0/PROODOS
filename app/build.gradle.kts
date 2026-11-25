@@ -15,8 +15,8 @@ android {
     applicationId = "com.aistudio.proodos.faamwd"
     minSdk = 24
     targetSdk = 36
-    versionCode = 22
-    versionName = "22.0"
+    versionCode = 24
+    versionName = "24.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -134,21 +134,12 @@ dependencies {
   androidTestImplementation(libs.androidx.runner)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
-  "ksp"(libs.androidx.room.compiler)
+  // "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
 
-abstract class KspSerialService : org.gradle.api.services.BuildService<org.gradle.api.services.BuildServiceParameters.None>
-
-val kspSerialService = gradle.sharedServices.registerIfAbsent("kspSerialService", KspSerialService::class.java) {
-    maxParallelUsages.set(1)
-}
-
 tasks.matching { it.name.startsWith("ksp") }.configureEach {
-    usesService(kspSerialService)
-    if (name.contains("Test")) {
-        enabled = false
-    }
+    enabled = false
 }
 
 abstract class CleanLauncherCacheTask : DefaultTask() {
