@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -30,15 +32,33 @@ enum class SyncState {
 }
 
 class FirestoreSyncManager(
-    private val context: Context,
+    context: Context,
     private val db: AppDatabase
 ) {
+    private val context: Context = context.applicationContext
+
+    companion object {
+        @Volatile
+        private var INSTANCE: FirestoreSyncManager? = null
+
+        fun getInstance(context: Context, db: AppDatabase): FirestoreSyncManager {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: FirestoreSyncManager(context.applicationContext, db).also {
+                    INSTANCE = it
+                }
+            }
+        }
+
+        fun getInstanceOrNull(): FirestoreSyncManager? = INSTANCE
+    }
+
     private val TAG = "FirestoreSync"
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    val syncScope: CoroutineScope get() = scope
 
     val firestore: FirebaseFirestore = try {
         FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
+            this.context.getString(R.string.firestore_database_id)
         ).apply {
             try {
                 firestoreSettings = firestoreSettings {
@@ -56,6 +76,9 @@ class FirestoreSyncManager(
     private val _syncState = MutableStateFlow(SyncState.OFFLINE)
     val syncState: StateFlow<SyncState> = _syncState.asStateFlow()
 
+    private val _syncProgressMessage = MutableStateFlow<String?>(null)
+    val syncProgressMessage: StateFlow<String?> = _syncProgressMessage.asStateFlow()
+
     var activeUserId: String? = null
         private set
 
@@ -71,28 +94,100 @@ class FirestoreSyncManager(
     private val activeSyncOperations = java.util.concurrent.atomic.AtomicInteger(0)
     private var syncDebounceJob: kotlinx.coroutines.Job? = null
     private var startSyncJob: kotlinx.coroutines.Job? = null
+    @Volatile
     private var isSnapshotPendingWrites = false
 
-    fun markSyncOperationStart() {
+    fun activeSyncOperationCount(): Int = activeSyncOperations.get()
+
+    fun hasPendingCloudWrites(): Boolean = isSnapshotPendingWrites
+
+    fun hasActiveSyncWork(): Boolean {
+        return activeUserId != null && (
+            activeSyncOperations.get() > 0 ||
+                isSnapshotPendingWrites ||
+                _syncState.value == SyncState.SYNCING
+            )
+    }
+
+    fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val activeNetwork = cm.activeNetwork ?: return false
+            val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return false
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (e: Exception) {
+            // Fallback to true if capability query throws on OEM firmware so sync still attempts flush
+            true
+        }
+    }
+
+    suspend fun awaitPendingCloudWritesIfOnline(timeoutMs: Long = 20_000L) {
+        if (activeUserId == null || !isNetworkAvailable()) return
+        try {
+            withTimeoutOrNull(timeoutMs) {
+                firestore.waitForPendingWrites().await()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "waitForPendingWrites interrupted or timed out", e)
+        }
+    }
+
+    fun notifyBackgroundFlushComplete() {
+        if (activeUserId != null && activeSyncOperations.get() == 0 && !isSnapshotPendingWrites) {
+            _syncState.value = SyncState.SYNCED
+            _syncProgressMessage.value = null
+        }
+    }
+
+    fun launchProtectedOperation(
+        statusMessage: String? = null,
+        block: suspend CoroutineScope.() -> Unit
+    ): Job {
+        val trackCloud = activeUserId != null
+        if (trackCloud) {
+            markSyncOperationStart(statusMessage)
+        }
+        return scope.launch {
+            try {
+                block()
+            } finally {
+                if (trackCloud) {
+                    markSyncOperationEnd()
+                }
+            }
+        }
+    }
+
+    fun markSyncOperationStart(statusMessage: String? = null) {
         if (activeUserId == null) return
         activeSyncOperations.incrementAndGet()
         syncDebounceJob?.cancel()
+        if (!statusMessage.isNullOrBlank()) {
+            _syncProgressMessage.value = statusMessage
+        }
         _syncState.value = SyncState.SYNCING
+        CloudSyncForegroundService.ensureStarted(context)
     }
 
     fun markSyncOperationEnd() {
         val remaining = activeSyncOperations.decrementAndGet().coerceAtLeast(0)
         if (activeUserId == null) {
             _syncState.value = SyncState.OFFLINE
+            _syncProgressMessage.value = null
+            CloudSyncForegroundService.requestStop(context)
             return
         }
         if (remaining == 0 && !isSnapshotPendingWrites) {
-            // Chờ 600ms ổn định: chắc chắn hoàn tất toàn bộ thao tác đồng bộ mới chuyển sang màu xanh
+            // Đợi Firestore ghi xong hoàn toàn lên máy chủ và ổn định trước khi chuyển sang trạng thái Đã đồng bộ
             syncDebounceJob?.cancel()
             syncDebounceJob = scope.launch {
+                awaitPendingCloudWritesIfOnline(timeoutMs = 15_000L)
                 kotlinx.coroutines.delay(800)
                 if (activeUserId != null && activeSyncOperations.get() == 0 && !isSnapshotPendingWrites) {
                     _syncState.value = SyncState.SYNCED
+                    _syncProgressMessage.value = null
                 }
             }
         }
@@ -102,6 +197,93 @@ class FirestoreSyncManager(
 
     var onSettingsUpdated: ((storeName: String?, isDarkMode: Boolean?, isGridView: Boolean?, currentLanguage: String?, manualCash: Double?, manualAccount: Double?) -> Unit)? = null
     var onAccountAuthUpdated: ((avatarUrl: String?, qrCodeUrl: String?, storeName: String?) -> Unit)? = null
+    var onMoneySourcePrefsUpdated: (() -> Unit)? = null
+
+    suspend fun awaitInitialSyncComplete(timeoutMs: Long = 5000L) {
+        val job = startSyncJob
+        if (job != null && job.isActive) {
+            withTimeoutOrNull(timeoutMs) {
+                job.join()
+            }
+        }
+    }
+
+    fun pauseListenersForLocalRestore() {
+        startSyncJob?.cancel()
+        startSyncJob = null
+        for (reg in listeners) {
+            try {
+                reg.remove()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error removing listener during local restore", e)
+            }
+        }
+        listeners.clear()
+    }
+
+    suspend fun replaceCloudWithLocalData(userId: String): Boolean = scope.async {
+        if (userId.isBlank()) return@async false
+        markSyncOperationStart("Đang đồng bộ dữ liệu khôi phục lên đám mây...")
+        try {
+            val userDoc = firestore.collection("users").document(userId)
+
+            val localCatIds = db.categoryDao().getAllCategoriesList().map { it.id.toString() }.toSet()
+            val localProdIds = db.productDao().getAllProductsList().map { it.id.toString() }.toSet()
+            val localInvIds = db.invoiceDao().getAllInvoicesList().map { it.id.toString() }.toSet()
+            val localOrderIds = db.importOrderDao().getAllImportOrdersList().map { it.id.toString() }.toSet()
+
+            // Remove stale cloud docs that do not exist in the restored backup
+            try {
+                userDoc.collection("categories").get().await().documents
+                    .filter { it.id !in localCatIds }
+                    .forEach { try { it.reference.delete().await() } catch (_: Exception) {} }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error cleaning stale cloud categories", e)
+            }
+            try {
+                userDoc.collection("products").get().await().documents
+                    .filter { it.id !in localProdIds }
+                    .forEach { try { it.reference.delete().await() } catch (_: Exception) {} }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error cleaning stale cloud products", e)
+            }
+            try {
+                userDoc.collection("invoices").get().await().documents
+                    .filter { it.id !in localInvIds }
+                    .forEach { try { it.reference.delete().await() } catch (_: Exception) {} }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error cleaning stale cloud invoices", e)
+            }
+            try {
+                userDoc.collection("importOrders").get().await().documents
+                    .filter { it.id !in localOrderIds }
+                    .forEach { try { it.reference.delete().await() } catch (_: Exception) {} }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error cleaning stale cloud importOrders", e)
+            }
+
+            // Push all restored local data (including exact manualCashAdjustment & manualAccountAdjustment)
+            val ok = backupAllDataToCloud(userId)
+
+            // Re-attach realtime listeners if still logged into the same account
+            withContext(Dispatchers.Main) {
+                if (activeUserId == userId && listeners.isEmpty()) {
+                    attachRealtimeListeners(userId)
+                }
+            }
+            ok
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in replaceCloudWithLocalData", e)
+            withContext(Dispatchers.Main) {
+                if (activeUserId == userId && listeners.isEmpty()) {
+                    attachRealtimeListeners(userId)
+                }
+            }
+            false
+        } finally {
+            markSyncOperationEnd()
+        }
+    }.await()
 
     private fun readRawImageBytes(context: Context, uriString: String?): Pair<ByteArray, String>? {
         if (uriString.isNullOrBlank()) return null
@@ -374,15 +556,15 @@ class FirestoreSyncManager(
                     isGridView?.let { editor.putBoolean("is_grid_view", it) }
                     currentLanguage?.let { editor.putString("current_language", it) }
                     isAutoBackup?.let { editor.putBoolean("auto_backup", it) }
-                    editor.putFloat("manual_cash_adjustment", manualCash.toFloat())
-                    editor.putFloat("manual_account_adjustment", manualAccount.toFloat())
-                    editor.apply()
+                    MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_CASH, manualCash)
+                    MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, manualAccount)
+                    editor.commit()
                     onSettingsUpdated?.invoke(storeName, isDarkMode, isGridView, currentLanguage, manualCash, manualAccount)
                 } else {
-                    prefs.edit()
-                        .putFloat("manual_cash_adjustment", 0f)
-                        .putFloat("manual_account_adjustment", 0f)
-                        .apply()
+                    val zeroEditor = prefs.edit()
+                    MoneySourcePrefs.putExactDouble(zeroEditor, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+                    MoneySourcePrefs.putExactDouble(zeroEditor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
+                    zeroEditor.commit()
                     onSettingsUpdated?.invoke(null, null, null, null, 0.0, 0.0)
                 }
 
@@ -490,11 +672,11 @@ class FirestoreSyncManager(
                     doc.getBoolean("isDebt")?.let { editor.putBoolean("invoice_debt_$id", it) }
                     doc.getLong("debtTime")?.let { editor.putLong("invoice_debt_time_$id", it) }
                     val debtPaid = doc.getDouble("debtPaid") ?: doc.getLong("debtPaid")?.toDouble()
-                    debtPaid?.let { editor.putFloat("invoice_debt_paid_$id", it.toFloat()) }
+                    debtPaid?.let { MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_$id", it) }
                     val debtPaidTm = doc.getDouble("debtPaidTm") ?: doc.getLong("debtPaidTm")?.toDouble()
-                    debtPaidTm?.let { editor.putFloat("invoice_debt_paid_tm_$id", it.toFloat()) }
+                    debtPaidTm?.let { MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_tm_$id", it) }
                     val debtPaidCk = doc.getDouble("debtPaidCk") ?: doc.getLong("debtPaidCk")?.toDouble()
-                    debtPaidCk?.let { editor.putFloat("invoice_debt_paid_ck_$id", it.toFloat()) }
+                    debtPaidCk?.let { MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_ck_$id", it) }
                     doc.getBoolean("costActive")?.let { editor.putBoolean("invoice_cost_active_$id", it) }
                     doc.getString("costAmount")?.let { editor.putString("invoice_cost_amount_$id", it) }
                     doc.getLong("calendarEventId")?.let { editor.putLong("invoice_calendar_event_$id", it) }
@@ -511,7 +693,8 @@ class FirestoreSyncManager(
                         invoiceItems.add(InvoiceItem(itemId, id, prodId, prodName, qty, sellPrice, importPrice))
                     }
                 }
-                editor.apply()
+                editor.commit()
+                onMoneySourcePrefsUpdated?.invoke()
                 isApplyingCloudSnapshot = true
                 try {
                     db.withTransaction {
@@ -546,9 +729,9 @@ class FirestoreSyncManager(
                     val invoiceImageUri = resolveCloudImageToLocalUri(context, userId, rawInvoiceImageUri, "invoice", id) ?: rawInvoiceImageUri
 
                     val cashPaid = doc.getDouble("cashPaid") ?: doc.getLong("cashPaid")?.toDouble()
-                    cashPaid?.let { ordEditor.putFloat("import_order_cash_paid_$id", it.toFloat()) }
+                    cashPaid?.let { MoneySourcePrefs.putExactDouble(ordEditor, "import_order_cash_paid_$id", it) }
                     val transferPaid = doc.getDouble("transferPaid") ?: doc.getLong("transferPaid")?.toDouble()
-                    transferPaid?.let { ordEditor.putFloat("import_order_transfer_paid_$id", it.toFloat()) }
+                    transferPaid?.let { MoneySourcePrefs.putExactDouble(ordEditor, "import_order_transfer_paid_$id", it) }
 
                     orders.add(ImportOrder(id, timestamp, supplierName, totalAmount, isDraft, invoiceImageUri))
                     val rawItems = doc.get("items") as? List<Map<String, Any>> ?: emptyList()
@@ -561,7 +744,7 @@ class FirestoreSyncManager(
                         orderItems.add(ImportOrderItem(itemId, id, prodId, prodName, qty, importPrice))
                     }
                 }
-                ordEditor.apply()
+                ordEditor.commit()
                 isApplyingCloudSnapshot = true
                 try {
                     db.withTransaction {
@@ -676,7 +859,9 @@ class FirestoreSyncManager(
             }
         }
         listeners.clear()
+        _syncProgressMessage.value = null
         _syncState.value = SyncState.OFFLINE
+        CloudSyncForegroundService.requestStop(context)
     }
 
     private suspend fun migrateLocalDataToCloud(userId: String) = withContext(Dispatchers.IO) {
@@ -728,14 +913,14 @@ class FirestoreSyncManager(
             for (inv in localInvoices) {
                 val invItems = itemsByInvoice[inv.id] ?: emptyList()
                 val paymentMethod = prefs.getString("invoice_payment_method_${inv.id}", "TM") ?: "TM"
-                val isDebt = prefs.getBoolean("invoice_debt_${inv.id}", false)
-                val debtTime = prefs.getLong("invoice_debt_time_${inv.id}", 0L)
-                val debtPaid = prefs.getFloat("invoice_debt_paid_${inv.id}", 0f).toDouble()
-                val debtPaidTm = prefs.getFloat("invoice_debt_paid_tm_${inv.id}", 0f).toDouble()
-                val debtPaidCk = prefs.getFloat("invoice_debt_paid_ck_${inv.id}", 0f).toDouble()
-                val costActive = prefs.getBoolean("invoice_cost_active_${inv.id}", false)
+                val isDebt = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_debt_${inv.id}", false)
+                val debtTime = MoneySourcePrefs.getSafeLong(prefs, "invoice_debt_time_${inv.id}", 0L)
+                val debtPaid = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_${inv.id}", 0.0)
+                val debtPaidTm = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_tm_${inv.id}", 0.0)
+                val debtPaidCk = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_ck_${inv.id}", 0.0)
+                val costActive = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_cost_active_${inv.id}", false)
                 val costAmount = prefs.getString("invoice_cost_amount_${inv.id}", "") ?: ""
-                val calendarEventId = prefs.getLong("invoice_calendar_event_${inv.id}", -1L)
+                val calendarEventId = MoneySourcePrefs.getSafeLong(prefs, "invoice_calendar_event_${inv.id}", -1L)
 
                 userDoc.collection("invoices").document(inv.id.toString()).set(
                     mapOf(
@@ -780,8 +965,8 @@ class FirestoreSyncManager(
             for (order in localOrders) {
                 val ordItems = itemsByOrder[order.id] ?: emptyList()
                 val invoiceImageBase64 = uploadOriginalImageToCloud(context, userId, order.invoiceImageUri, "invoice_${order.id}")
-                val cashPaid = prefs.getFloat("import_order_cash_paid_${order.id}", 0f).toDouble()
-                val transferPaid = prefs.getFloat("import_order_transfer_paid_${order.id}", 0f).toDouble()
+                val cashPaid = MoneySourcePrefs.getExactDouble(prefs, "import_order_cash_paid_${order.id}", 0.0)
+                val transferPaid = MoneySourcePrefs.getExactDouble(prefs, "import_order_transfer_paid_${order.id}", 0.0)
 
                 userDoc.collection("importOrders").document(order.id.toString()).set(
                     mapOf(
@@ -813,13 +998,13 @@ class FirestoreSyncManager(
             val storeName = prefs.getString("saved_store_name", "") ?: ""
             val isAutoBackup = prefs.getBoolean("auto_backup", true)
             val hasAnyOrdersOrProducts = localProds.isNotEmpty() || localInvoices.isNotEmpty() || localOrders.isNotEmpty()
-            val manualCash = if (hasAnyOrdersOrProducts) prefs.getFloat("manual_cash_adjustment", 0f).toDouble() else 0.0
-            val manualAccount = if (hasAnyOrdersOrProducts) prefs.getFloat("manual_account_adjustment", 0f).toDouble() else 0.0
+            val manualCash = if (hasAnyOrdersOrProducts) MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0) else 0.0
+            val manualAccount = if (hasAnyOrdersOrProducts) MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0) else 0.0
             if (!hasAnyOrdersOrProducts) {
-                prefs.edit()
-                    .putFloat("manual_cash_adjustment", 0f)
-                    .putFloat("manual_account_adjustment", 0f)
-                    .apply()
+                val resetEditor = prefs.edit()
+                MoneySourcePrefs.putExactDouble(resetEditor, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+                MoneySourcePrefs.putExactDouble(resetEditor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
+                resetEditor.apply()
                 onSettingsUpdated?.invoke(null, null, null, null, 0.0, 0.0)
             }
             val isDarkMode = prefs.getBoolean("is_dark_mode", false)
@@ -873,17 +1058,23 @@ class FirestoreSyncManager(
     suspend fun backupAllDataToCloud(
         userId: String,
         onProgress: ((Float, String) -> Unit)? = null
-    ): Boolean = withContext(Dispatchers.IO) {
-        markSyncOperationStart()
+    ): Boolean = scope.async {
+        val notifyProgress: (Float, String) -> Unit = { pct, msg ->
+            _syncProgressMessage.value = msg
+            try {
+                onProgress?.invoke(pct, msg)
+            } catch (_: Exception) {}
+        }
+        markSyncOperationStart("Đang đồng bộ toàn bộ dữ liệu lên đám mây...")
         try {
             val userDoc = firestore.collection("users").document(userId)
             val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
 
-            onProgress?.invoke(0.05f, "Đang kết nối tài khoản đám mây...")
+            notifyProgress(0.05f, "Đang kết nối tài khoản đám mây...")
 
             // 1. Categories
             val localCats = db.categoryDao().getAllCategoriesList()
-            onProgress?.invoke(0.12f, "Đang đồng bộ danh mục (${localCats.size})...")
+            notifyProgress(0.12f, "Đang đồng bộ danh mục (${localCats.size})...")
             for (cat in localCats) {
                 userDoc.collection("categories").document(cat.id.toString()).set(
                     mapOf(
@@ -903,7 +1094,7 @@ class FirestoreSyncManager(
                 val pct = 0.15f + (idx.toFloat() / totalProds) * 0.30f
                 val hasImg = !prod.imageUri.isNullOrBlank()
                 val label = if (hasImg) "Đang tải ảnh gốc & sản phẩm: ${prod.name}..." else "Đang đồng bộ sản phẩm: ${prod.name}..."
-                onProgress?.invoke(pct, label)
+                notifyProgress(pct, label)
                 val imageBase64 = uploadOriginalImageToCloud(context, userId, prod.imageUri, "prod_${prod.id}")
                 userDoc.collection("products").document(prod.id.toString()).set(
                     mapOf(
@@ -930,17 +1121,17 @@ class FirestoreSyncManager(
             val totalInvs = localInvoices.size.coerceAtLeast(1)
             for ((idx, inv) in localInvoices.withIndex()) {
                 val pct = 0.45f + (idx.toFloat() / totalInvs) * 0.20f
-                onProgress?.invoke(pct, "Đang đồng bộ hóa đơn #${inv.id}...")
+                notifyProgress(pct, "Đang đồng bộ hóa đơn #${inv.id}...")
                 val invItems = itemsByInvoice[inv.id] ?: emptyList()
                 val paymentMethod = prefs.getString("invoice_payment_method_${inv.id}", "TM") ?: "TM"
-                val isDebt = prefs.getBoolean("invoice_debt_${inv.id}", false)
-                val debtTime = prefs.getLong("invoice_debt_time_${inv.id}", 0L)
-                val debtPaid = prefs.getFloat("invoice_debt_paid_${inv.id}", 0f).toDouble()
-                val debtPaidTm = prefs.getFloat("invoice_debt_paid_tm_${inv.id}", 0f).toDouble()
-                val debtPaidCk = prefs.getFloat("invoice_debt_paid_ck_${inv.id}", 0f).toDouble()
-                val costActive = prefs.getBoolean("invoice_cost_active_${inv.id}", false)
+                val isDebt = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_debt_${inv.id}", false)
+                val debtTime = MoneySourcePrefs.getSafeLong(prefs, "invoice_debt_time_${inv.id}", 0L)
+                val debtPaid = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_${inv.id}", 0.0)
+                val debtPaidTm = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_tm_${inv.id}", 0.0)
+                val debtPaidCk = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_ck_${inv.id}", 0.0)
+                val costActive = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_cost_active_${inv.id}", false)
                 val costAmount = prefs.getString("invoice_cost_amount_${inv.id}", "") ?: ""
-                val calendarEventId = prefs.getLong("invoice_calendar_event_${inv.id}", -1L)
+                val calendarEventId = MoneySourcePrefs.getSafeLong(prefs, "invoice_calendar_event_${inv.id}", -1L)
 
                 userDoc.collection("invoices").document(inv.id.toString()).set(
                     mapOf(
@@ -986,11 +1177,11 @@ class FirestoreSyncManager(
                 val pct = 0.65f + (idx.toFloat() / totalOrders) * 0.20f
                 val hasImg = !order.invoiceImageUri.isNullOrBlank()
                 val label = if (hasImg) "Đang tải ảnh hóa đơn gốc & đơn nhập #${order.id}..." else "Đang đồng bộ đơn nhập #${order.id}..."
-                onProgress?.invoke(pct, label)
+                notifyProgress(pct, label)
                 val ordItems = itemsByOrder[order.id] ?: emptyList()
                 val invoiceImageBase64 = uploadOriginalImageToCloud(context, userId, order.invoiceImageUri, "invoice_${order.id}")
-                val cashPaid = prefs.getFloat("import_order_cash_paid_${order.id}", 0f).toDouble()
-                val transferPaid = prefs.getFloat("import_order_transfer_paid_${order.id}", 0f).toDouble()
+                val cashPaid = MoneySourcePrefs.getExactDouble(prefs, "import_order_cash_paid_${order.id}", 0.0)
+                val transferPaid = MoneySourcePrefs.getExactDouble(prefs, "import_order_transfer_paid_${order.id}", 0.0)
 
                 userDoc.collection("importOrders").document(order.id.toString()).set(
                     mapOf(
@@ -1019,11 +1210,11 @@ class FirestoreSyncManager(
             }
 
             // 5. Settings & Configurations
-            onProgress?.invoke(0.88f, "Đang đồng bộ cấu hình & cài đặt hệ thống...")
+            notifyProgress(0.88f, "Đang đồng bộ cấu hình & cài đặt hệ thống...")
             val storeName = prefs.getString("saved_store_name", "") ?: ""
             val isAutoBackup = prefs.getBoolean("auto_backup", true)
-            val manualCash = prefs.getFloat("manual_cash_adjustment", 0f).toDouble()
-            val manualAccount = prefs.getFloat("manual_account_adjustment", 0f).toDouble()
+            val manualCash = MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+            val manualAccount = MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
             val isDarkMode = prefs.getBoolean("is_dark_mode", false)
             val isGridView = prefs.getBoolean("is_grid_view", false)
             val currentLanguage = prefs.getString("current_language", "Tiếng Việt") ?: "Tiếng Việt"
@@ -1067,7 +1258,7 @@ class FirestoreSyncManager(
             }
 
             // 6. Manifest sync
-            onProgress?.invoke(0.96f, "Đang hoàn tất đồng bộ an toàn...")
+            notifyProgress(0.96f, "Đang hoàn tất đồng bộ an toàn...")
             userDoc.collection("backups").document("latest").set(
                 mapOf(
                     "backupTimestamp" to FieldValue.serverTimestamp(),
@@ -1080,16 +1271,16 @@ class FirestoreSyncManager(
                 com.google.firebase.firestore.SetOptions.merge()
             ).await()
 
-            onProgress?.invoke(1.0f, "Đã đồng bộ hóa thành công toàn bộ dữ liệu & hình ảnh!")
+            notifyProgress(1.0f, "Đã đồng bộ hóa thành công toàn bộ dữ liệu & hình ảnh!")
             true
         } catch (e: Exception) {
             Log.e(TAG, "Error in backupAllDataToCloud", e)
-            onProgress?.invoke(0f, "Lỗi đồng bộ: ${e.localizedMessage}")
+            notifyProgress(0f, "Lỗi đồng bộ: ${e.localizedMessage}")
             false
         } finally {
             markSyncOperationEnd()
         }
-    }
+    }.await()
 
     suspend fun syncAllDataToCloud(
         userId: String,
@@ -1210,11 +1401,11 @@ class FirestoreSyncManager(
                         doc.getBoolean("isDebt")?.let { editor.putBoolean("invoice_debt_$id", it) }
                         doc.getLong("debtTime")?.let { editor.putLong("invoice_debt_time_$id", it) }
                         val debtPaid = doc.getDouble("debtPaid") ?: doc.getLong("debtPaid")?.toDouble()
-                        debtPaid?.let { editor.putFloat("invoice_debt_paid_$id", it.toFloat()) }
+                        debtPaid?.let { MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_$id", it) }
                         val debtPaidTm = doc.getDouble("debtPaidTm") ?: doc.getLong("debtPaidTm")?.toDouble()
-                        debtPaidTm?.let { editor.putFloat("invoice_debt_paid_tm_$id", it.toFloat()) }
+                        debtPaidTm?.let { MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_tm_$id", it) }
                         val debtPaidCk = doc.getDouble("debtPaidCk") ?: doc.getLong("debtPaidCk")?.toDouble()
-                        debtPaidCk?.let { editor.putFloat("invoice_debt_paid_ck_$id", it.toFloat()) }
+                        debtPaidCk?.let { MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_ck_$id", it) }
                         doc.getBoolean("costActive")?.let { editor.putBoolean("invoice_cost_active_$id", it) }
                         doc.getString("costAmount")?.let { editor.putString("invoice_cost_amount_$id", it) }
                         doc.getLong("calendarEventId")?.let { editor.putLong("invoice_calendar_event_$id", it) }
@@ -1252,7 +1443,8 @@ class FirestoreSyncManager(
                             )
                         }
                     }
-                    editor.apply()
+                    editor.commit()
+                    onMoneySourcePrefsUpdated?.invoke()
 
                     isApplyingCloudSnapshot = true
                     try {
@@ -1295,9 +1487,9 @@ class FirestoreSyncManager(
                         val invoiceImageUri = resolveCloudImageToLocalUri(context, userId, rawInvoiceImageUri, "invoice", id) ?: rawInvoiceImageUri
 
                         val cashPaid = doc.getDouble("cashPaid") ?: doc.getLong("cashPaid")?.toDouble()
-                        cashPaid?.let { ordEditor.putFloat("import_order_cash_paid_$id", it.toFloat()) }
+                        cashPaid?.let { MoneySourcePrefs.putExactDouble(ordEditor, "import_order_cash_paid_$id", it) }
                         val transferPaid = doc.getDouble("transferPaid") ?: doc.getLong("transferPaid")?.toDouble()
-                        transferPaid?.let { ordEditor.putFloat("import_order_transfer_paid_$id", it.toFloat()) }
+                        transferPaid?.let { MoneySourcePrefs.putExactDouble(ordEditor, "import_order_transfer_paid_$id", it) }
 
                         orders.add(
                             ImportOrder(
@@ -1329,7 +1521,7 @@ class FirestoreSyncManager(
                             )
                         }
                     }
-                    ordEditor.apply()
+                    ordEditor.commit()
 
                     isApplyingCloudSnapshot = true
                     try {
@@ -1371,8 +1563,8 @@ class FirestoreSyncManager(
                 if (isAutoBackup != null) {
                     editor.putBoolean("auto_backup", isAutoBackup)
                 }
-                editor.putFloat("manual_cash_adjustment", manualCash.toFloat())
-                editor.putFloat("manual_account_adjustment", manualAccount.toFloat())
+                MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_CASH, manualCash)
+                MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, manualAccount)
                 if (isDarkMode != null) {
                     editor.putBoolean("is_dark_mode", isDarkMode)
                 }
@@ -1382,15 +1574,15 @@ class FirestoreSyncManager(
                 if (!currentLanguage.isNullOrBlank()) {
                     editor.putString("current_language", currentLanguage)
                 }
-                editor.apply()
+                editor.commit()
 
                 onSettingsUpdated?.invoke(cloudStoreName, isDarkMode, isGridView, currentLanguage, manualCash, manualAccount)
             } else if (snapshot != null && !snapshot.exists()) {
                 val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
-                prefs.edit()
-                    .putFloat("manual_cash_adjustment", 0f)
-                    .putFloat("manual_account_adjustment", 0f)
-                    .apply()
+                val zeroEditor = prefs.edit()
+                MoneySourcePrefs.putExactDouble(zeroEditor, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+                MoneySourcePrefs.putExactDouble(zeroEditor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
+                zeroEditor.commit()
                 onSettingsUpdated?.invoke(null, null, null, null, 0.0, 0.0)
             }
         }
@@ -1424,21 +1616,27 @@ class FirestoreSyncManager(
     private fun updateSyncStatusFromSnapshot(hasPendingWrites: Boolean) {
         if (activeUserId == null) {
             _syncState.value = SyncState.OFFLINE
+            _syncProgressMessage.value = null
             return
         }
         isSnapshotPendingWrites = hasPendingWrites
         if (hasPendingWrites || activeSyncOperations.get() > 0) {
             syncDebounceJob?.cancel()
             _syncState.value = SyncState.SYNCING
+            if (hasPendingWrites && isNetworkAvailable()) {
+                CloudSyncForegroundService.ensureStarted(context)
+            }
         } else {
             // Khi không còn pending writes và không còn tác vụ nào đang ghi:
-            // Chờ 600ms ổn định chắc chắn thành công mới chuyển sang màu xanh, tránh chuyển đổi nhấp nháy
+            // Chờ 800ms ổn định chắc chắn thành công mới chuyển sang màu xanh, tránh chuyển đổi nhấp nháy
             if (_syncState.value != SyncState.SYNCED) {
                 syncDebounceJob?.cancel()
                 syncDebounceJob = scope.launch {
+                    awaitPendingCloudWritesIfOnline(timeoutMs = 15_000L)
                     kotlinx.coroutines.delay(800)
                     if (activeUserId != null && activeSyncOperations.get() == 0 && !isSnapshotPendingWrites) {
                         _syncState.value = SyncState.SYNCED
+                        _syncProgressMessage.value = null
                     }
                 }
             }
@@ -1450,7 +1648,7 @@ class FirestoreSyncManager(
     fun syncSaveProduct(product: Product) {
         val uid = activeUserId ?: return
         if (isApplyingCloudSnapshot) return
-        markSyncOperationStart()
+        markSyncOperationStart("Đang đồng bộ sản phẩm: ${product.name}...")
         scope.launch {
             try {
                 val cloudImage = uploadOriginalImageToCloud(context, uid, product.imageUri, "prod_${product.id}")
@@ -1545,12 +1743,12 @@ class FirestoreSyncManager(
             try {
                 val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
                 val paymentMethod = prefs.getString("invoice_payment_method_${invoice.id}", "TM") ?: "TM"
-                val isDebt = prefs.getBoolean("invoice_debt_${invoice.id}", false)
-                val debtTime = prefs.getLong("invoice_debt_time_${invoice.id}", 0L)
-                val debtPaid = prefs.getFloat("invoice_debt_paid_${invoice.id}", 0f).toDouble()
-                val debtPaidTm = prefs.getFloat("invoice_debt_paid_tm_${invoice.id}", 0f).toDouble()
-                val debtPaidCk = prefs.getFloat("invoice_debt_paid_ck_${invoice.id}", 0f).toDouble()
-                val costActive = prefs.getBoolean("invoice_cost_active_${invoice.id}", false)
+                val isDebt = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_debt_${invoice.id}", false)
+                val debtTime = MoneySourcePrefs.getSafeLong(prefs, "invoice_debt_time_${invoice.id}", 0L)
+                val debtPaid = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_${invoice.id}", 0.0)
+                val debtPaidTm = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_tm_${invoice.id}", 0.0)
+                val debtPaidCk = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_ck_${invoice.id}", 0.0)
+                val costActive = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_cost_active_${invoice.id}", false)
                 val costAmount = prefs.getString("invoice_cost_amount_${invoice.id}", "") ?: ""
 
                 firestore.collection("users").document(uid)
@@ -1633,12 +1831,12 @@ class FirestoreSyncManager(
     fun syncSaveImportOrder(order: ImportOrder, items: List<ImportOrderItem>) {
         val uid = activeUserId ?: return
         if (isApplyingCloudSnapshot) return
-        markSyncOperationStart()
+        markSyncOperationStart("Đang đồng bộ đơn nhập hàng...")
         scope.launch {
             try {
                 val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
-                val cashPaid = prefs.getFloat("import_order_cash_paid_${order.id}", 0f).toDouble()
-                val transferPaid = prefs.getFloat("import_order_transfer_paid_${order.id}", 0f).toDouble()
+                val cashPaid = MoneySourcePrefs.getExactDouble(prefs, "import_order_cash_paid_${order.id}", 0.0)
+                val transferPaid = MoneySourcePrefs.getExactDouble(prefs, "import_order_transfer_paid_${order.id}", 0.0)
                 val cloudInvoiceImage = uploadOriginalImageToCloud(context, uid, order.invoiceImageUri, "invoice_${order.id}")
                 firestore.collection("users").document(uid)
                     .collection("importOrders").document(order.id.toString())

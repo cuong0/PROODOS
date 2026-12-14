@@ -3,6 +3,7 @@ package com.example.ui
 import android.content.Context
 import android.util.Log
 import com.example.data.FirestoreSyncManager
+import com.example.data.MoneySourcePrefs
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.Firebase
@@ -674,10 +675,10 @@ object AccountAuthManager {
         // 1. Xóa sạch dữ liệu nguồn tiền và cài đặt cục bộ ngay lập tức để tránh rò rỉ sang phiên sau
         try {
             val proodosPrefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
-            proodosPrefs.edit()
-                .putFloat("manual_cash_adjustment", 0f)
-                .putFloat("manual_account_adjustment", 0f)
-                .commit()
+            val editor = proodosPrefs.edit()
+            MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+            MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
+            editor.commit()
         } catch (e: Exception) {
             Log.e(TAG, "Error resetting financial adjustments before delete", e)
         }

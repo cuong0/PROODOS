@@ -1,7 +1,7 @@
 {
   "firestore": [
     {
-      "database": "ai-studio-android-proodos-06e20c67-f42f-4aff-8991-0e20b4de6667",
+      "database": "ai-studio-android-proodos-f71779ea-56f7-447f-b8f7-481654f6f192",
       "rules": "firestore.rules"
     }
   ],

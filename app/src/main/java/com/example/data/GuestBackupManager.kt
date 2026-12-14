@@ -88,15 +88,16 @@ object GuestBackupManager {
                 obj.put("customerName", inv.customerName ?: JSONObject.NULL)
                 obj.put("customerPhone", inv.customerPhone ?: JSONObject.NULL)
 
-                // Extra prefs
-                val paymentMethod = prefs.getString("invoice_payment_method_${inv.id}", "TM")
-                val isDebt = prefs.getBoolean("invoice_debt_${inv.id}", false)
-                val debtTime = prefs.getLong("invoice_debt_time_${inv.id}", 0L)
-                val debtPaid = prefs.getFloat("invoice_debt_paid_${inv.id}", 0f)
-                val debtPaidTm = prefs.getFloat("invoice_debt_paid_tm_${inv.id}", 0f)
-                val debtPaidCk = prefs.getFloat("invoice_debt_paid_ck_${inv.id}", 0f)
-                val costActive = prefs.getBoolean("invoice_cost_active_${inv.id}", false)
-                val costAmount = prefs.getString("invoice_cost_amount_${inv.id}", "")
+                // Extra prefs (exact 64-bit double precision)
+                val paymentMethod = prefs.getString("invoice_payment_method_${inv.id}", "TM") ?: "TM"
+                val isDebt = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_debt_${inv.id}", false)
+                val debtTime = MoneySourcePrefs.getSafeLong(prefs, "invoice_debt_time_${inv.id}", 0L)
+                val debtPaid = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_${inv.id}", 0.0)
+                val debtPaidTm = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_tm_${inv.id}", 0.0)
+                val debtPaidCk = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_ck_${inv.id}", 0.0)
+                val costActive = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_cost_active_${inv.id}", false)
+                val costAmount = prefs.getString("invoice_cost_amount_${inv.id}", "") ?: ""
+                val calendarEventId = MoneySourcePrefs.getSafeLong(prefs, "invoice_calendar_event_${inv.id}", -1L)
 
                 obj.put("paymentMethod", paymentMethod)
                 obj.put("isDebt", isDebt)
@@ -106,6 +107,7 @@ object GuestBackupManager {
                 obj.put("debtPaidCk", debtPaidCk)
                 obj.put("costActive", costActive)
                 obj.put("costAmount", costAmount)
+                obj.put("calendarEventId", calendarEventId)
 
                 invArray.put(obj)
             }
@@ -135,8 +137,8 @@ object GuestBackupManager {
                 obj.put("totalAmount", order.totalAmount)
                 obj.put("isDraft", order.isDraft)
                 obj.put("invoiceImageUri", order.invoiceImageUri ?: JSONObject.NULL)
-                val cashPaid = prefs.getFloat("import_order_cash_paid_${order.id}", 0f)
-                val transferPaid = prefs.getFloat("import_order_transfer_paid_${order.id}", 0f)
+                val cashPaid = MoneySourcePrefs.getExactDouble(prefs, "import_order_cash_paid_${order.id}", 0.0)
+                val transferPaid = MoneySourcePrefs.getExactDouble(prefs, "import_order_transfer_paid_${order.id}", 0.0)
                 obj.put("cashPaid", cashPaid)
                 obj.put("transferPaid", transferPaid)
                 importArray.put(obj)
@@ -155,6 +157,17 @@ object GuestBackupManager {
                 importItemsArray.put(obj)
             }
             rootJson.put("importOrderItems", importItemsArray)
+
+            // Money Source (Nguồn tiền: Tiền mặt & Tài khoản) with exact Double precision
+            val moneySnapshot = MoneySourcePrefs.computeSnapshot(invoices, prefs)
+            val moneyObj = JSONObject()
+            moneyObj.put("manualCashAdjustment", moneySnapshot.manualCashAdjustment)
+            moneyObj.put("manualAccountAdjustment", moneySnapshot.manualAccountAdjustment)
+            moneyObj.put("invoiceCashTotal", moneySnapshot.invoiceCashTotal)
+            moneyObj.put("invoiceAccountTotal", moneySnapshot.invoiceAccountTotal)
+            moneyObj.put("cashBalance", moneySnapshot.cashBalance)
+            moneyObj.put("accountBalance", moneySnapshot.accountBalance)
+            rootJson.put("moneySource", moneyObj)
 
             // Write to file
             val file = File(context.filesDir, BACKUP_FILE_NAME)
@@ -201,6 +214,11 @@ object GuestBackupManager {
             val rootJson = JSONObject(content)
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val editor = prefs.edit()
+
+            // Remove stale invoice & import order financial keys before restoring
+            prefs.all.keys.filter { it.startsWith("invoice_") || it.startsWith("import_order_") }.forEach {
+                editor.remove(it)
+            }
 
             // Restore Store Name
             val savedStore = rootJson.optString("storeName", "")
@@ -253,15 +271,16 @@ object GuestBackupManager {
                         customerPhone = if (obj.isNull("customerPhone")) null else obj.getString("customerPhone")
                     )
                 )
-                // Restore extra prefs
+                // Restore extra prefs (exact 64-bit double precision)
                 if (obj.has("paymentMethod")) editor.putString("invoice_payment_method_$id", obj.getString("paymentMethod"))
                 if (obj.has("isDebt")) editor.putBoolean("invoice_debt_$id", obj.getBoolean("isDebt"))
                 if (obj.has("debtTime")) editor.putLong("invoice_debt_time_$id", obj.getLong("debtTime"))
-                if (obj.has("debtPaid")) editor.putFloat("invoice_debt_paid_$id", obj.getDouble("debtPaid").toFloat())
-                if (obj.has("debtPaidTm")) editor.putFloat("invoice_debt_paid_tm_$id", obj.getDouble("debtPaidTm").toFloat())
-                if (obj.has("debtPaidCk")) editor.putFloat("invoice_debt_paid_ck_$id", obj.getDouble("debtPaidCk").toFloat())
+                if (obj.has("debtPaid")) MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_$id", obj.getDouble("debtPaid"))
+                if (obj.has("debtPaidTm")) MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_tm_$id", obj.getDouble("debtPaidTm"))
+                if (obj.has("debtPaidCk")) MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_ck_$id", obj.getDouble("debtPaidCk"))
                 if (obj.has("costActive")) editor.putBoolean("invoice_cost_active_$id", obj.getBoolean("costActive"))
                 if (obj.has("costAmount")) editor.putString("invoice_cost_amount_$id", obj.getString("costAmount"))
+                if (obj.has("calendarEventId")) editor.putLong("invoice_calendar_event_$id", obj.getLong("calendarEventId"))
             }
 
             // Invoice items
@@ -298,8 +317,8 @@ object GuestBackupManager {
                         invoiceImageUri = if (obj.isNull("invoiceImageUri")) null else obj.getString("invoiceImageUri")
                     )
                 )
-                if (obj.has("cashPaid")) editor.putFloat("import_order_cash_paid_$id", obj.getDouble("cashPaid").toFloat())
-                if (obj.has("transferPaid")) editor.putFloat("import_order_transfer_paid_$id", obj.getDouble("transferPaid").toFloat())
+                if (obj.has("cashPaid")) MoneySourcePrefs.putExactDouble(editor, "import_order_cash_paid_$id", obj.getDouble("cashPaid"))
+                if (obj.has("transferPaid")) MoneySourcePrefs.putExactDouble(editor, "import_order_transfer_paid_$id", obj.getDouble("transferPaid"))
             }
 
             val importItemsArray = rootJson.optJSONArray("importOrderItems") ?: JSONArray()
@@ -318,7 +337,28 @@ object GuestBackupManager {
                 )
             }
 
-            editor.apply()
+            // Commit invoice & import order prefs first so computeInvoiceTotals sees exact restored metadata
+            editor.commit()
+
+            // Restore Money Source (Nguồn tiền: Tiền mặt & Tài khoản) accurately
+            val moneyObj = rootJson.optJSONObject("moneySource")
+            if (moneyObj != null) {
+                val (restoredInvoiceCash, restoredInvoiceAccount) = MoneySourcePrefs.computeInvoiceTotals(invoices, prefs)
+                val restoredManualCash = if (moneyObj.has("cashBalance") && !moneyObj.isNull("cashBalance")) {
+                    moneyObj.getDouble("cashBalance") - restoredInvoiceCash
+                } else {
+                    moneyObj.optDouble("manualCashAdjustment", 0.0)
+                }
+                val restoredManualAccount = if (moneyObj.has("accountBalance") && !moneyObj.isNull("accountBalance")) {
+                    moneyObj.getDouble("accountBalance") - restoredInvoiceAccount
+                } else {
+                    moneyObj.optDouble("manualAccountAdjustment", 0.0)
+                }
+                val moneyEditor = prefs.edit()
+                MoneySourcePrefs.putExactDouble(moneyEditor, MoneySourcePrefs.KEY_MANUAL_CASH, restoredManualCash)
+                MoneySourcePrefs.putExactDouble(moneyEditor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, restoredManualAccount)
+                moneyEditor.commit()
+            }
 
             // Insert into Room
             db.withTransaction {
@@ -494,6 +534,10 @@ object GuestBackupManager {
                 )
             }
 
+            val moneyObj = rootJson.optJSONObject("moneySource")
+            val manualCashAdj = moneyObj?.optDouble("manualCashAdjustment", 0.0) ?: 0.0
+            val manualAccountAdj = moneyObj?.optDouble("manualAccountAdjustment", 0.0) ?: 0.0
+
             GuestBackupData(
                 storeName = savedStore,
                 categories = cats,
@@ -502,7 +546,9 @@ object GuestBackupManager {
                 invoiceItems = invoiceItems,
                 importOrders = importOrders,
                 importOrderItems = importOrderItems,
-                extraPrefs = extraPrefs
+                extraPrefs = extraPrefs,
+                manualCashAdjustment = manualCashAdj,
+                manualAccountAdjustment = manualAccountAdj
             )
         } catch (e: Exception) {
             Log.e(TAG, "Error reading guest backup data", e)
@@ -519,6 +565,8 @@ data class GuestBackupData(
     val invoiceItems: List<InvoiceItem>,
     val importOrders: List<ImportOrder>,
     val importOrderItems: List<ImportOrderItem>,
-    val extraPrefs: Map<String, Any>
+    val extraPrefs: Map<String, Any>,
+    val manualCashAdjustment: Double = 0.0,
+    val manualAccountAdjustment: Double = 0.0
 )
 

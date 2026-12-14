@@ -62,6 +62,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        com.example.data.CloudSyncForegroundService.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        com.example.data.CloudSyncForegroundService.onAppMovedToBackground(applicationContext)
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)

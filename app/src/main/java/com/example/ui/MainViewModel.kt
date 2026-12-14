@@ -56,7 +56,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         importOrderDao = db.importOrderDao()
     )
     val userRepository = UserRepository(application)
-    val syncManager = FirestoreSyncManager(application, db)
+    val syncManager = FirestoreSyncManager.getInstance(application, db)
     val syncState: StateFlow<SyncState> = syncManager.syncState
 
     private val _currentUserProfile = MutableStateFlow<UserProfile?>(null)
@@ -143,8 +143,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val p = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
             val editor = p.edit()
-            editor.putFloat("manual_cash_adjustment", 0f)
-            editor.putFloat("manual_account_adjustment", 0f)
+            MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+            MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
             p.all.keys.filter { it.startsWith("invoice_") || it.startsWith("import_order_") }.forEach { key ->
                 editor.remove(key)
             }
@@ -152,6 +152,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: Exception) {
             Log.e("MainViewModel", "Error resetting local financial prefs", e)
         }
+        bumpMoneySourceRevision()
     }
 
     fun deleteCurrentAccount(
@@ -443,18 +444,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val pMethod = guestData.extraPrefs["invoice_payment_method_$oldId"]?.toString() ?: "TM"
                         val isDebt = guestData.extraPrefs["invoice_debt_$oldId"] as? Boolean ?: false
                         val debtTime = (guestData.extraPrefs["invoice_debt_time_$oldId"] as? Number)?.toLong() ?: 0L
-                        val debtPaid = (guestData.extraPrefs["invoice_debt_paid_$oldId"] as? Number)?.toFloat() ?: 0f
-                        val debtPaidTm = (guestData.extraPrefs["invoice_debt_paid_tm_$oldId"] as? Number)?.toFloat() ?: 0f
-                        val debtPaidCk = (guestData.extraPrefs["invoice_debt_paid_ck_$oldId"] as? Number)?.toFloat() ?: 0f
+                        val debtPaid = (guestData.extraPrefs["invoice_debt_paid_$oldId"] as? Number)?.toDouble() ?: 0.0
+                        val debtPaidTm = (guestData.extraPrefs["invoice_debt_paid_tm_$oldId"] as? Number)?.toDouble() ?: 0.0
+                        val debtPaidCk = (guestData.extraPrefs["invoice_debt_paid_ck_$oldId"] as? Number)?.toDouble() ?: 0.0
                         val costActive = guestData.extraPrefs["invoice_cost_active_$oldId"] as? Boolean ?: false
                         val costAmount = guestData.extraPrefs["invoice_cost_amount_$oldId"]?.toString() ?: ""
 
                         editor.putString("invoice_payment_method_$newInvId", pMethod)
                         editor.putBoolean("invoice_debt_$newInvId", isDebt)
                         editor.putLong("invoice_debt_time_$newInvId", debtTime)
-                        editor.putFloat("invoice_debt_paid_$newInvId", debtPaid)
-                        editor.putFloat("invoice_debt_paid_tm_$newInvId", debtPaidTm)
-                        editor.putFloat("invoice_debt_paid_ck_$newInvId", debtPaidCk)
+                        MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_$newInvId", debtPaid)
+                        MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_tm_$newInvId", debtPaidTm)
+                        MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_ck_$newInvId", debtPaidCk)
                         editor.putBoolean("invoice_cost_active_$newInvId", costActive)
                         editor.putString("invoice_cost_amount_$newInvId", costAmount)
                         addedInvoiceCount++
@@ -494,17 +495,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         db.importOrderDao().insertImportOrderItems(newItems)
 
                         val oldId = gOrder.id
-                        val cashPaid = (guestData.extraPrefs["import_order_cash_paid_$oldId"] as? Number)?.toFloat() ?: 0f
-                        val transferPaid = (guestData.extraPrefs["import_order_transfer_paid_$oldId"] as? Number)?.toFloat() ?: 0f
-                        if (cashPaid > 0f) editor.putFloat("import_order_cash_paid_$newOrderId", cashPaid)
-                        if (transferPaid > 0f) editor.putFloat("import_order_transfer_paid_$newOrderId", transferPaid)
+                        val cashPaid = (guestData.extraPrefs["import_order_cash_paid_$oldId"] as? Number)?.toDouble() ?: 0.0
+                        val transferPaid = (guestData.extraPrefs["import_order_transfer_paid_$oldId"] as? Number)?.toDouble() ?: 0.0
+                        if (cashPaid > 0.0) MoneySourcePrefs.putExactDouble(editor, "import_order_cash_paid_$newOrderId", cashPaid)
+                        if (transferPaid > 0.0) MoneySourcePrefs.putExactDouble(editor, "import_order_transfer_paid_$newOrderId", transferPaid)
                         addedImportOrderCount++
+                    }
+
+                    // Gộp điều chỉnh nguồn tiền (Tiền mặt & Tài khoản) từ dữ liệu khách nếu có
+                    if (guestData.manualCashAdjustment != 0.0 || guestData.manualAccountAdjustment != 0.0) {
+                        val mergedManualCash = manualCashAdjustment.value + guestData.manualCashAdjustment
+                        val mergedManualAccount = manualAccountAdjustment.value + guestData.manualAccountAdjustment
+                        MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_CASH, mergedManualCash)
+                        MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, mergedManualAccount)
+                        withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            manualCashAdjustment.value = mergedManualCash
+                            manualAccountAdjustment.value = mergedManualAccount
+                        }
                     }
 
                     // Đánh dấu đã gộp trong phiên này nhưng GIỮ NGUYÊN file GuestBackup trên máy
                     // để khi người dùng ấn Đăng xuất thì dữ liệu sẵn có trên máy trước khi đăng nhập vẫn được giữ nguyên!
                     editor.putBoolean("has_merged_guest_backup_in_session", true)
-                    editor.apply()
+                    editor.commit()
+                    bumpMoneySourceRevision()
                 }
 
                 // 2. Lấy toàn bộ dữ liệu hiện có trong máy (SQLite Room Database)
@@ -535,7 +549,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 // Tính tổng số đơn nợ (công nợ)
                 val totalDebtsCount = localInvs.count {
-                    prefs.getBoolean("invoice_debt_${it.id}", false) || prefs.getFloat("invoice_debt_paid_${it.id}", 0f) > 0f
+                    MoneySourcePrefs.getSafeBoolean(prefs, "invoice_debt_${it.id}", false) ||
+                        MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_${it.id}", 0.0) > 0.0
                 }
 
                 val mergeNote = if (mergedProductCount > 0) " (Đã gộp số lượng $mergedProductCount mặt hàng trùng)" else ""
@@ -577,6 +592,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val guestStore = prefs.getString("guest_backup_store_name", "") ?: ""
                     setStoreName(guestStore)
                     if (restored) {
+                        manualCashAdjustment.value = MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+                        manualAccountAdjustment.value = MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
+                        bumpMoneySourceRevision()
                         GuestBackupManager.deleteGuestBackup(context)
                     }
                 } else {
@@ -612,9 +630,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onProgress: (Float, String) -> Unit,
         onComplete: (Boolean) -> Unit
     ) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang sao lưu dữ liệu lên đám mây...") {
             val success = syncManager.backupAllDataToCloud(userId) { progress, message ->
-                viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                syncManager.syncScope.launch(kotlinx.coroutines.Dispatchers.Main) {
                     onProgress(progress, message)
                 }
             }
@@ -629,9 +647,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onComplete: (Boolean) -> Unit = {}
     ) {
         val uid = _currentFirebaseUser.value?.uid ?: _currentAppAccount.value?.userId ?: return
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ toàn bộ dữ liệu lên đám mây...") {
             val success = syncManager.syncAllDataToCloud(uid) { progress, message ->
-                viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                syncManager.syncScope.launch(kotlinx.coroutines.Dispatchers.Main) {
                     onProgress(progress, message)
                 }
             }
@@ -771,11 +789,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var storeName = MutableStateFlow(prefs.getString("saved_store_name", "") ?: "")
         private set
 
-    var manualCashAdjustment = MutableStateFlow(try { prefs.getFloat("manual_cash_adjustment", 0f).toDouble() } catch (e: Exception) { 0.0 })
+    var manualCashAdjustment = MutableStateFlow(MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0))
         private set
 
-    var manualAccountAdjustment = MutableStateFlow(try { prefs.getFloat("manual_account_adjustment", 0f).toDouble() } catch (e: Exception) { 0.0 })
+    var manualAccountAdjustment = MutableStateFlow(MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0))
         private set
+
+    // Bumped whenever invoice/money-source SharedPreferences change so UI recomposes accurately
+    private val _moneySourceRevision = MutableStateFlow(0L)
+    val moneySourceRevision: StateFlow<Long> = _moneySourceRevision.asStateFlow()
+
+    fun bumpMoneySourceRevision() {
+        _moneySourceRevision.value = _moneySourceRevision.value + 1L
+    }
 
     // Active POS Cart
     private val _cart = MutableStateFlow<List<CartItem>>(emptyList())
@@ -852,6 +878,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 manualCash?.let { manualCashAdjustment.value = it }
                 manualAccount?.let { manualAccountAdjustment.value = it }
+                bumpMoneySourceRevision()
+            }
+        }
+        syncManager.onMoneySourcePrefsUpdated = {
+            viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                bumpMoneySourceRevision()
             }
         }
         syncManager.onAccountAuthUpdated = { cloudAvatar, cloudQr, cloudStore ->
@@ -1000,12 +1032,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     editor.remove(key)
                 }
             }
-            editor.putFloat("manual_cash_adjustment", 0f)
-            editor.putFloat("manual_account_adjustment", 0f)
+            MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+            MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
             editor.remove("saved_cart_items")
             editor.putBoolean("has_initialized_dummy_data", true)
-            editor.apply()
+            editor.commit()
             withContext(kotlinx.coroutines.Dispatchers.Main) {
+                bumpMoneySourceRevision()
                 clearCart()
                 onComplete()
             }
@@ -1174,15 +1207,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             updates["debtTime"] = it
         }
         debtPaid?.let {
-            editor.putFloat("invoice_debt_paid_$invoiceId", it.toFloat())
+            MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_$invoiceId", it)
             updates["debtPaid"] = it
         }
         debtPaidTm?.let {
-            editor.putFloat("invoice_debt_paid_tm_$invoiceId", it.toFloat())
+            MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_tm_$invoiceId", it)
             updates["debtPaidTm"] = it
         }
         debtPaidCk?.let {
-            editor.putFloat("invoice_debt_paid_ck_$invoiceId", it.toFloat())
+            MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_ck_$invoiceId", it)
             updates["debtPaidCk"] = it
         }
         costActive?.let {
@@ -1197,7 +1230,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             editor.putLong("invoice_calendar_event_$invoiceId", it)
             updates["calendarEventId"] = it
         }
-        editor.apply()
+        editor.commit()
+        bumpMoneySourceRevision()
         if (updates.isNotEmpty()) {
             syncManager.syncUpdateInvoiceMetadata(invoiceId, updates)
         }
@@ -1205,15 +1239,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun syncCashBookAdjustments(manualCash: Double? = null, manualAccount: Double? = null) {
         val editor = prefs.edit()
-        manualCash?.let { 
-            editor.putFloat("manual_cash_adjustment", it.toFloat())
+        manualCash?.let {
+            MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_CASH, it)
             manualCashAdjustment.value = it
         }
-        manualAccount?.let { 
-            editor.putFloat("manual_account_adjustment", it.toFloat())
+        manualAccount?.let {
+            MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, it)
             manualAccountAdjustment.value = it
         }
-        editor.apply()
+        editor.commit()
+        bumpMoneySourceRevision()
         syncManager.syncSaveSettings(manualCashAdjustment = manualCash, manualAccountAdjustment = manualAccount)
     }
 
@@ -1221,7 +1256,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun checkout(customerName: String?, customerPhone: String?, paymentMethod: String = "TM", onComplete: () -> Unit) {
         val cartItems = _cart.value
         if (cartItems.isEmpty()) return
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ hóa đơn bán hàng...") {
             val resolvedCustomerName = customerName?.trim() ?: ""
             val invoiceId = repository.createInvoice(
                 storeName = resolvedCustomerName,
@@ -1230,7 +1265,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cartItems = cartItems
             )
             val prefs = getApplication<android.app.Application>().getSharedPreferences("proodos_prefs", android.content.Context.MODE_PRIVATE)
-            prefs.edit().putString("invoice_payment_method_$invoiceId", paymentMethod).apply()
+            prefs.edit().putString("invoice_payment_method_$invoiceId", paymentMethod).commit()
 
             repository.allInvoicesWithItems.first().find { it.invoice.id == invoiceId.toInt() }?.let { invWithItems ->
                 syncManager.syncSaveInvoice(invWithItems.invoice, invWithItems.items)
@@ -1241,8 +1276,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            clearCart()
-            onComplete()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                bumpMoneySourceRevision()
+                clearCart()
+                onComplete()
+            }
         }
     }
 
@@ -1313,7 +1351,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         imageUri: String?,
         onComplete: () -> Unit
     ) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ sản phẩm: $name...") {
             var categoryId: Int? = null
             if (categoryName.isNotBlank() && categoryName != "Không danh mục") {
                 val existing = repository.getCategoryByName(categoryName)
@@ -1344,7 +1382,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (categoryId != null) {
                 repository.allCategories.first().find { it.id == categoryId }?.let { syncManager.syncSaveCategory(it) }
             }
-            onComplete()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                onComplete()
+            }
         }
     }
 
@@ -1360,7 +1400,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         supplierName: String,
         onComplete: () -> Unit
     ) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ sản phẩm: $name...") {
             var categoryId: Int? = null
             if (categoryName.isNotBlank() && categoryName != "Không danh mục") {
                 val existing = repository.getCategoryByName(categoryName)
@@ -1389,7 +1429,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             repository.updateProduct(product)
             syncManager.syncSaveProduct(product)
-            onComplete()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                onComplete()
+            }
         }
     }
 
@@ -1399,7 +1441,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         assignedProductIds: List<Int>,
         onComplete: () -> Unit
     ) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ danh mục: $name...") {
             val catId = repository.insertCategory(Category(name = name)).toInt()
             val cat = Category(id = catId, name = name)
             syncManager.syncSaveCategory(cat)
@@ -1412,12 +1454,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     syncManager.syncSaveProduct(updated)
                 }
             }
-            onComplete()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                onComplete()
+            }
         }
     }
 
     fun deleteCategoryFromDb(category: Category) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ xóa danh mục...") {
             // Un-link any tied products first
             products.value.filter { it.categoryId == category.id }.forEach { prod ->
                 val updated = prod.copy(categoryId = null)
@@ -1430,21 +1474,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateCategoryInDb(category: Category) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ danh mục...") {
             repository.updateCategory(category)
             syncManager.syncSaveCategory(category)
         }
     }
 
     fun deleteProductFromDb(product: Product) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ xóa sản phẩm...") {
             repository.deleteProduct(product)
             syncManager.syncDeleteProduct(product.id)
         }
     }
 
     fun removeProductFromCategory(product: Product) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ sản phẩm...") {
             val updated = product.copy(categoryId = null)
             repository.updateProduct(updated)
             syncManager.syncSaveProduct(updated)
@@ -1460,22 +1504,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         invoiceImageUri: String? = null,
         onComplete: () -> Unit
     ) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ đơn nhập hàng mới...") {
             val savedImage = withContext(kotlinx.coroutines.Dispatchers.IO) {
                 saveUriToInternalStorage(invoiceImageUri, isInvoice = true)
             }
             val orderId = repository.createImportOrder(supplierName, items, isDraft, savedImage)
-            prefs.edit()
-                .putFloat("import_order_cash_paid_$orderId", cashPaid.toFloat())
-                .putFloat("import_order_transfer_paid_$orderId", transferPaid.toFloat())
-                .apply()
+            val orderPrefsEditor = prefs.edit()
+            MoneySourcePrefs.putExactDouble(orderPrefsEditor, "import_order_cash_paid_$orderId", cashPaid)
+            MoneySourcePrefs.putExactDouble(orderPrefsEditor, "import_order_transfer_paid_$orderId", transferPaid)
+            orderPrefsEditor.commit()
             repository.allImportOrdersWithItems.first().find { it.importOrder.id == orderId.toInt() }?.let { created ->
                 syncManager.syncSaveImportOrder(created.importOrder, created.items)
                 for (item in created.items) {
                     repository.getProductById(item.productId)?.let { syncManager.syncSaveProduct(it) }
                 }
             }
-            onComplete()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                onComplete()
+            }
         }
     }
 
@@ -1486,7 +1532,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         returnPrice: Double,
         onComplete: () -> Unit
     ) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ hoàn trả hàng nhập...") {
             val product = repository.getProductById(productId)
             if (product != null) {
                 val updatedStock = (product.stockQuantity - returnQuantity).coerceAtLeast(0)
@@ -1496,12 +1542,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val refundValue = returnQuantity * returnPrice
-            val currentManualCash = prefs.getFloat("manual_cash_adjustment", 0f).toDouble()
+            val currentManualCash = MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
             val newCash = currentManualCash + refundValue
-            prefs.edit()
-                .putFloat("manual_cash_adjustment", newCash.toFloat())
-                .apply()
-            manualCashAdjustment.value = newCash
+            val refundEditor = prefs.edit()
+            MoneySourcePrefs.putExactDouble(refundEditor, MoneySourcePrefs.KEY_MANUAL_CASH, newCash)
+            refundEditor.commit()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                manualCashAdjustment.value = newCash
+                bumpMoneySourceRevision()
+            }
             syncManager.syncSaveSettings(manualCashAdjustment = newCash)
 
             val oldItems = db.importOrderDao().getImportOrderItemsByOrderId(orderId)
@@ -1522,31 +1571,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            onComplete()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                onComplete()
+            }
         }
     }
 
     fun completeImportOrder(orderWithItems: ImportOrderWithItems, onComplete: () -> Unit) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ hoàn tất đơn nhập hàng...") {
             val orderId = orderWithItems.importOrder.id
             val cashPaidKey = "import_order_cash_paid_$orderId"
             val transferPaidKey = "import_order_transfer_paid_$orderId"
-            
-            val cashPaid = prefs.getFloat(cashPaidKey, 0f).toDouble()
-            val transferPaid = prefs.getFloat(transferPaidKey, 0f).toDouble()
+
+            val cashPaid = MoneySourcePrefs.getExactDouble(prefs, cashPaidKey, 0.0)
+            val transferPaid = MoneySourcePrefs.getExactDouble(prefs, transferPaidKey, 0.0)
 
             // Deduct from manual adjustments upon completion
-            val currentManualCash = prefs.getFloat("manual_cash_adjustment", 0f).toDouble()
-            val currentManualAccount = prefs.getFloat("manual_account_adjustment", 0f).toDouble()
+            val currentManualCash = MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+            val currentManualAccount = MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
 
             val newCash = currentManualCash - cashPaid
             val newAcc = currentManualAccount - transferPaid
-            prefs.edit()
-                .putFloat("manual_cash_adjustment", newCash.toFloat())
-                .putFloat("manual_account_adjustment", newAcc.toFloat())
-                .apply()
-            manualCashAdjustment.value = newCash
-            manualAccountAdjustment.value = newAcc
+            val completeEditor = prefs.edit()
+            MoneySourcePrefs.putExactDouble(completeEditor, MoneySourcePrefs.KEY_MANUAL_CASH, newCash)
+            MoneySourcePrefs.putExactDouble(completeEditor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, newAcc)
+            completeEditor.commit()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                manualCashAdjustment.value = newCash
+                manualAccountAdjustment.value = newAcc
+                bumpMoneySourceRevision()
+            }
             syncManager.syncSaveSettings(manualCashAdjustment = newCash, manualAccountAdjustment = newAcc)
 
             repository.completeImportOrder(orderWithItems)
@@ -1556,43 +1610,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             for (item in orderWithItems.items) {
                 repository.getProductById(item.productId)?.let { syncManager.syncSaveProduct(it) }
             }
-            onComplete()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                onComplete()
+            }
         }
     }
 
     fun deleteImportOrder(orderWithItems: ImportOrderWithItems) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ xóa đơn nhập hàng...") {
             val orderId = orderWithItems.importOrder.id
             val cashPaidKey = "import_order_cash_paid_$orderId"
             val transferPaidKey = "import_order_transfer_paid_$orderId"
-            
-            val cashPaid = if (prefs.contains(cashPaidKey)) {
-                prefs.getFloat(cashPaidKey, 0f).toDouble()
+
+            val cashPaid = if (prefs.contains(cashPaidKey) || prefs.contains(MoneySourcePrefs.exactBitsKey(cashPaidKey))) {
+                MoneySourcePrefs.getExactDouble(prefs, cashPaidKey, 0.0)
             } else {
                 orderWithItems.importOrder.totalAmount
             }
-            val transferPaid = prefs.getFloat(transferPaidKey, 0f).toDouble()
+            val transferPaid = MoneySourcePrefs.getExactDouble(prefs, transferPaidKey, 0.0)
 
             if (!orderWithItems.importOrder.isDraft) {
                 // Refund to manual adjustments only if it is NOT a draft
-                val currentManualCash = prefs.getFloat("manual_cash_adjustment", 0f).toDouble()
-                val currentManualAccount = prefs.getFloat("manual_account_adjustment", 0f).toDouble()
+                val currentManualCash = MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+                val currentManualAccount = MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
 
                 val newCash = currentManualCash + cashPaid
                 val newAcc = currentManualAccount + transferPaid
-                prefs.edit()
-                    .putFloat("manual_cash_adjustment", newCash.toFloat())
-                    .putFloat("manual_account_adjustment", newAcc.toFloat())
-                    .apply()
-                manualCashAdjustment.value = newCash
-                manualAccountAdjustment.value = newAcc
+                val deleteEditor = prefs.edit()
+                MoneySourcePrefs.putExactDouble(deleteEditor, MoneySourcePrefs.KEY_MANUAL_CASH, newCash)
+                MoneySourcePrefs.putExactDouble(deleteEditor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, newAcc)
+                deleteEditor.commit()
+                withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    manualCashAdjustment.value = newCash
+                    manualAccountAdjustment.value = newAcc
+                    bumpMoneySourceRevision()
+                }
                 syncManager.syncSaveSettings(manualCashAdjustment = newCash, manualAccountAdjustment = newAcc)
             }
 
             prefs.edit()
                 .remove(cashPaidKey)
+                .remove(MoneySourcePrefs.exactBitsKey(cashPaidKey))
                 .remove(transferPaidKey)
-                .apply()
+                .remove(MoneySourcePrefs.exactBitsKey(transferPaidKey))
+                .commit()
 
             repository.deleteImportOrder(orderWithItems)
             syncManager.syncDeleteImportOrder(orderWithItems.importOrder.id)
@@ -1611,7 +1672,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         invoiceImageUri: String? = null,
         onComplete: () -> Unit
     ) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ cập nhật đơn nhập hàng...") {
             val savedImage = withContext(kotlinx.coroutines.Dispatchers.IO) {
                 saveUriToInternalStorage(invoiceImageUri, isInvoice = true)
             }
@@ -1622,7 +1683,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             for (item in items) {
                 repository.getProductById(item.productId)?.let { syncManager.syncSaveProduct(it) }
             }
-            onComplete()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                onComplete()
+            }
         }
     }
 
@@ -1636,7 +1699,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         imageUri: String? = null,
         onComplete: (Product) -> Unit
     ) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ sản phẩm: $name...") {
             var categoryId: Int? = null
             if (categoryName.isNotBlank() && categoryName != "Không danh mục") {
                 val existing = repository.getCategoryByName(categoryName)
@@ -1700,15 +1763,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refundInvoice(invoice: InvoiceWithItems, onComplete: () -> Unit) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ hoàn trả hóa đơn...") {
             repository.refundInvoice(invoice)
             syncManager.syncDeleteInvoice(invoice.invoice.id)
             for (item in invoice.items) {
                 repository.getProductById(item.productId)?.let { syncManager.syncSaveProduct(it) }
             }
-            activeInvoice.value = null
-            selectSubScreen(null)
-            onComplete()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                activeInvoice.value = null
+                selectSubScreen(null)
+                onComplete()
+            }
         }
     }
 
@@ -1718,7 +1783,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             onComplete(false)
             return
         }
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ cập nhật hóa đơn...") {
             var addedTotal = 0.0
             var addedProfit = 0.0
 
@@ -1761,20 +1826,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 repository.getProductById(cartItem.product.id)?.let { syncManager.syncSaveProduct(it) }
             }
 
-            // Clear the cart
-            clearCart()
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                // Clear the cart
+                clearCart()
 
-            // Update local state so UI updates immediately
-            activeInvoice.value = InvoiceWithItems(
-                invoice = updatedInvoice,
-                items = updatedItems
-            )
-            onComplete(true)
+                // Update local state so UI updates immediately
+                activeInvoice.value = InvoiceWithItems(
+                    invoice = updatedInvoice,
+                    items = updatedItems
+                )
+                onComplete(true)
+            }
         }
     }
 
     fun updateInvoiceItemInActiveInvoice(invoice: InvoiceWithItems, item: InvoiceItem, newPrice: Double, newQty: Int) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ cập nhật hóa đơn...") {
             val priceDiff = (newPrice * newQty) - (item.sellPrice * item.quantity)
             val profitDiff = ((newPrice - item.importPrice) * newQty) - ((item.sellPrice - item.importPrice) * item.quantity)
             val qtyDiff = newQty - item.quantity
@@ -1804,15 +1871,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (it.id == item.id) updatedItem else it
             }
             syncManager.syncSaveInvoice(updatedInvoice, updatedItems)
-            activeInvoice.value = InvoiceWithItems(
-                invoice = updatedInvoice,
-                items = updatedItems
-            )
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                activeInvoice.value = InvoiceWithItems(
+                    invoice = updatedInvoice,
+                    items = updatedItems
+                )
+            }
         }
     }
 
     fun deleteInvoiceItemFromActiveInvoice(invoice: InvoiceWithItems, item: InvoiceItem) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ cập nhật hóa đơn...") {
             val priceDiff = item.sellPrice * item.quantity
             val profitDiff = (item.sellPrice - item.importPrice) * item.quantity
 
@@ -1838,15 +1907,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // 4. Update the activeInvoice state flow
             val updatedItems = invoice.items.filter { it.id != item.id }
             syncManager.syncSaveInvoice(updatedInvoice, updatedItems)
-            activeInvoice.value = InvoiceWithItems(
-                invoice = updatedInvoice,
-                items = updatedItems
-            )
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                activeInvoice.value = InvoiceWithItems(
+                    invoice = updatedInvoice,
+                    items = updatedItems
+                )
+            }
         }
     }
 
     fun updateCustomerName(oldName: String, newName: String) {
-        viewModelScope.launch {
+        syncManager.launchProtectedOperation("Đang đồng bộ thông tin khách hàng...") {
             val trimmedOld = oldName.trim()
             val trimmedNew = newName.trim()
             repository.updateStoreName(oldName, trimmedNew)
@@ -1901,13 +1972,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     backupMessage.value = "Đang chuẩn bị dữ liệu..."
                 }
 
-                val categoriesList = db.categoryDao().getAllCategoriesList()
-                val initialProductsList = db.productDao().getAllProductsList()
-                val invoicesList = db.invoiceDao().getAllInvoicesList()
-                val itemsList = db.invoiceDao().getAllInvoiceItemsList()
-                val initialImportOrdersList = db.importOrderDao().getAllImportOrdersList()
-                val importOrderItemsList = db.importOrderDao().getAllImportOrderItemsList()
-                val prefsKeys = prefs.all.filterValues { it != null }.keys.toList()
+                // Đảm bảo dữ liệu đám mây của tài khoản đang đăng nhập (nếu có) đã tải xong trước khi chụp bản sao lưu
+                if (syncManager.activeUserId != null) {
+                    syncManager.awaitInitialSyncComplete()
+                }
+
+                // Chụp toàn bộ bảng cơ sở dữ liệu trong một transaction duy nhất để mọi số liệu khớp tuyệt đối
+                var categoriesList = emptyList<Category>()
+                var initialProductsList = emptyList<Product>()
+                var invoicesList = emptyList<Invoice>()
+                var itemsList = emptyList<InvoiceItem>()
+                var initialImportOrdersList = emptyList<ImportOrder>()
+                var importOrderItemsList = emptyList<ImportOrderItem>()
+                db.withTransaction {
+                    categoriesList = db.categoryDao().getAllCategoriesList()
+                    initialProductsList = db.productDao().getAllProductsList()
+                    invoicesList = db.invoiceDao().getAllInvoicesList()
+                    itemsList = db.invoiceDao().getAllInvoiceItemsList()
+                    initialImportOrdersList = db.importOrderDao().getAllImportOrdersList()
+                    importOrderItemsList = db.importOrderDao().getAllImportOrderItemsList()
+                }
+
+                // Đồng bộ chính xác điều chỉnh nguồn tiền (Tiền mặt & Tài khoản) đang hiển thị của tài khoản hiện tại
+                val exactManualCash = manualCashAdjustment.value
+                val exactManualAccount = manualAccountAdjustment.value
+                val syncPrefsEditor = prefs.edit()
+                MoneySourcePrefs.putExactDouble(syncPrefsEditor, MoneySourcePrefs.KEY_MANUAL_CASH, exactManualCash)
+                MoneySourcePrefs.putExactDouble(syncPrefsEditor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, exactManualAccount)
+                syncPrefsEditor.commit()
+
+                val moneySnapshot = MoneySourcePrefs.computeSnapshot(
+                    invoices = invoicesList,
+                    prefs = prefs,
+                    overrideManualCash = exactManualCash,
+                    overrideManualAccount = exactManualAccount
+                )
+
+                val validInvoiceIds = invoicesList.map { it.id }.toSet()
+                val validImportOrderIds = initialImportOrdersList.map { it.id }.toSet()
+                val excludedBackupPrefKeys = setOf(
+                    "has_active_guest_backup",
+                    "guest_backup_store_name",
+                    "has_merged_guest_backup_in_session"
+                )
+                fun extractTrailingEntityId(key: String): Int? {
+                    val clean = key.removeSuffix(MoneySourcePrefs.EXACT_BITS_SUFFIX)
+                    return clean.substringAfterLast("_").toIntOrNull()
+                }
+                val filteredPrefsMap = linkedMapOf<String, Any>()
+                prefs.all.forEach { (key, value) ->
+                    if (value == null || key in excludedBackupPrefKeys) return@forEach
+                    if (key.startsWith("invoice_")) {
+                        val invId = extractTrailingEntityId(key)
+                        if (invId != null && invId !in validInvoiceIds) return@forEach
+                    } else if (key.startsWith("import_order_")) {
+                        val ordId = extractTrailingEntityId(key)
+                        if (ordId != null && ordId !in validImportOrderIds) return@forEach
+                    }
+                    filteredPrefsMap[key] = value
+                }
+                // Đảm bảo giá trị chính xác 64-bit cho các khóa điều chỉnh nguồn tiền trong shared_preferences
+                filteredPrefsMap[MoneySourcePrefs.KEY_MANUAL_CASH] = moneySnapshot.manualCashAdjustment
+                filteredPrefsMap[MoneySourcePrefs.KEY_MANUAL_ACCOUNT] = moneySnapshot.manualAccountAdjustment
+                filteredPrefsMap[MoneySourcePrefs.exactBitsKey(MoneySourcePrefs.KEY_MANUAL_CASH)] =
+                    java.lang.Double.doubleToRawLongBits(moneySnapshot.manualCashAdjustment)
+                filteredPrefsMap[MoneySourcePrefs.exactBitsKey(MoneySourcePrefs.KEY_MANUAL_ACCOUNT)] =
+                    java.lang.Double.doubleToRawLongBits(moneySnapshot.manualAccountAdjustment)
+
+                val prefsKeys = filteredPrefsMap.keys.toList()
                 val filesDir = appContext.filesDir
                 val existingFiles = (filesDir.listFiles { file -> file.isFile } ?: emptyArray()).toMutableList()
 
@@ -2029,8 +2161,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     writer.name("is_dark_mode").value(prefs.getBoolean("is_dark_mode", false))
                     writer.name("current_language").value(prefs.getString("current_language", "Tiếng Việt") ?: "Tiếng Việt")
                     writer.name("has_initialized_dummy_data").value(prefs.getBoolean("has_initialized_dummy_data", false))
+                    writer.name("manual_cash_adjustment").value(moneySnapshot.manualCashAdjustment)
+                    writer.name("manual_account_adjustment").value(moneySnapshot.manualAccountAdjustment)
                     writer.endObject()
-                    incrementProgress("Cài đặt hệ thống")
+
+                    // 1b. Money Source (Nguồn tiền: Tiền mặt & Tài khoản) khớp chính xác tuyệt đối với tài khoản đang đăng nhập
+                    val activeAccount = _currentAppAccount.value
+                    val activeUid = syncManager.activeUserId ?: activeAccount?.userId ?: ""
+                    val activeEmail = activeAccount?.email ?: _currentUserProfile.value?.email ?: ""
+                    writer.name("money_source")
+                    writer.beginObject()
+                    writer.name("account_user_id").value(activeUid)
+                    writer.name("account_email").value(activeEmail)
+                    writer.name("account_store_name").value(storeName.value)
+                    writer.name("manual_cash_adjustment").value(moneySnapshot.manualCashAdjustment)
+                    writer.name("manual_account_adjustment").value(moneySnapshot.manualAccountAdjustment)
+                    writer.name("invoice_cash_total").value(moneySnapshot.invoiceCashTotal)
+                    writer.name("invoice_account_total").value(moneySnapshot.invoiceAccountTotal)
+                    writer.name("cash_balance").value(moneySnapshot.cashBalance)
+                    writer.name("account_balance").value(moneySnapshot.accountBalance)
+                    writer.endObject()
+
+                    incrementProgress("Cài đặt hệ thống & Nguồn tiền")
                     kotlinx.coroutines.delay(10)
 
                     // 2. Categories
@@ -2083,13 +2235,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         writer.name("customerName").value(inv.customerName ?: "")
                         writer.name("customerPhone").value(inv.customerPhone ?: "")
                         
-                        val isDebt = prefs.getBoolean("invoice_debt_${inv.id}", false)
+                        val paymentMethod = prefs.getString("invoice_payment_method_${inv.id}", "TM") ?: "TM"
+                        val isDebt = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_debt_${inv.id}", false)
+                        val debtPaid = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_${inv.id}", 0.0)
+                        val debtPaidTm = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_tm_${inv.id}", 0.0)
+                        val debtPaidCk = MoneySourcePrefs.getExactDouble(prefs, "invoice_debt_paid_ck_${inv.id}", 0.0)
+                        val debtTime = MoneySourcePrefs.getSafeLong(prefs, "invoice_debt_time_${inv.id}", 0L)
+                        val calendarEventId = MoneySourcePrefs.getSafeLong(prefs, "invoice_calendar_event_${inv.id}", -1L)
+                        val costActive = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_cost_active_${inv.id}", false)
+                        val costAmount = prefs.getString("invoice_cost_amount_${inv.id}", "") ?: ""
+
+                        writer.name("payment_method").value(paymentMethod)
                         writer.name("is_debt").value(isDebt)
-                        if (isDebt) {
-                            writer.name("debt_paid").value(prefs.getFloat("invoice_debt_paid_${inv.id}", 0f).toDouble())
-                            writer.name("debt_time").value(prefs.getLong("invoice_debt_time_${inv.id}", 0L))
-                            writer.name("calendar_event_id").value(prefs.getLong("invoice_calendar_event_${inv.id}", -1L))
-                        }
+                        writer.name("debt_paid").value(debtPaid)
+                        writer.name("debt_paid_tm").value(debtPaidTm)
+                        writer.name("debt_paid_ck").value(debtPaidCk)
+                        writer.name("debt_time").value(debtTime)
+                        writer.name("calendar_event_id").value(calendarEventId)
+                        writer.name("cost_active").value(costActive)
+                        writer.name("cost_amount").value(costAmount)
                         writer.endObject()
                         incrementProgress("Hóa đơn: ${inv.id}")
                         kotlinx.coroutines.delay(5)
@@ -2125,6 +2289,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         writer.name("totalAmount").value(order.totalAmount)
                         writer.name("isDraft").value(order.isDraft)
                         writer.name("invoiceImageUri").value(order.invoiceImageUri ?: "")
+                        writer.name("cash_paid").value(MoneySourcePrefs.getExactDouble(prefs, "import_order_cash_paid_${order.id}", 0.0))
+                        writer.name("transfer_paid").value(MoneySourcePrefs.getExactDouble(prefs, "import_order_transfer_paid_${order.id}", 0.0))
                         writer.endObject()
                         incrementProgress("Đơn nhập: ${order.id}")
                         kotlinx.coroutines.delay(5)
@@ -2148,20 +2314,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     writer.endArray()
 
-                    // 6. Complete SharedPreferences
+                    // 6. Complete SharedPreferences (filtered to active account's valid entities, exact Double precision)
                     writer.name("shared_preferences")
                     writer.beginObject()
-                    prefs.all.forEach { (key, value) ->
-                        if (value != null) {
-                            writer.name(key)
-                            when (value) {
-                                is Boolean -> writer.value(value)
-                                is Int -> writer.value(value.toLong())
-                                is Long -> writer.value(value)
-                                is Float -> writer.value(value.toDouble())
-                                is Double -> writer.value(value)
-                                else -> writer.value(value.toString())
-                            }
+                    filteredPrefsMap.forEach { (key, value) ->
+                        writer.name(key)
+                        when (value) {
+                            is Boolean -> writer.value(value)
+                            is Int -> writer.value(value.toLong())
+                            is Long -> writer.value(value)
+                            is Float -> writer.value(value.toDouble())
+                            is Double -> writer.value(value)
+                            else -> writer.value(value.toString())
                         }
                     }
                     writer.endObject()
@@ -2419,6 +2583,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val invoiceDebtsMap = mutableMapOf<Int, JSONObject>()
                     val importedInvoiceItems = mutableListOf<InvoiceItem>()
                     val importedImportOrders = mutableListOf<ImportOrder>()
+                    val importOrderPaymentsMap = mutableMapOf<Int, Pair<Double?, Double?>>()
                     val importedImportOrderItems = mutableListOf<ImportOrderItem>()
                     val importedPrefs = mutableMapOf<String, Any>()
 
@@ -2428,6 +2593,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     var newIsDarkMode: Boolean? = null
                     var newLanguage: String? = null
                     var hasInitDummy: Boolean? = null
+                    var appSettingsManualCash: Double? = null
+                    var appSettingsManualAccount: Double? = null
+
+                    var msManualCash: Double? = null
+                    var msManualAccount: Double? = null
+                    var msCashBalance: Double? = null
+                    var msAccountBalance: Double? = null
 
                     context.contentResolver.openInputStream(uri)?.use { inputStream ->
                         val reader = android.util.JsonReader(inputStream.bufferedReader(Charsets.UTF_8))
@@ -2444,6 +2616,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                             "is_dark_mode" -> newIsDarkMode = reader.nextBoolean()
                                             "current_language" -> newLanguage = reader.nextString().ifBlank { null }
                                             "has_initialized_dummy_data" -> hasInitDummy = reader.nextBoolean()
+                                            "manual_cash_adjustment" -> appSettingsManualCash = reader.nextDouble()
+                                            "manual_account_adjustment" -> appSettingsManualAccount = reader.nextDouble()
+                                            else -> reader.skipValue()
+                                        }
+                                    }
+                                    reader.endObject()
+                                }
+                                "money_source" -> {
+                                    reader.beginObject()
+                                    while (reader.hasNext()) {
+                                        when (reader.nextName()) {
+                                            "manual_cash_adjustment" -> msManualCash = reader.nextDouble()
+                                            "manual_account_adjustment" -> msManualAccount = reader.nextDouble()
+                                            "cash_balance" -> msCashBalance = reader.nextDouble()
+                                            "account_balance" -> msAccountBalance = reader.nextDouble()
                                             else -> reader.skipValue()
                                         }
                                     }
@@ -2553,10 +2740,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         var profit = 0.0
                                         var customerName: String? = null
                                         var customerPhone: String? = null
-                                        var isDebt = false
-                                        var debtPaid = 0.0
-                                        var debtTime = 0L
-                                        var calendarEventId = -1L
+                                        var paymentMethod: String? = null
+                                        var isDebt: Boolean? = null
+                                        var debtPaid: Double? = null
+                                        var debtPaidTm: Double? = null
+                                        var debtPaidCk: Double? = null
+                                        var debtTime: Long? = null
+                                        var calendarEventId: Long? = null
+                                        var costActive: Boolean? = null
+                                        var costAmount: String? = null
                                         while (reader.hasNext()) {
                                             when (reader.nextName()) {
                                                 "id" -> id = reader.nextInt()
@@ -2566,10 +2758,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                                 "profit" -> profit = reader.nextDouble()
                                                 "customerName" -> customerName = reader.nextString().ifBlank { null }
                                                 "customerPhone" -> customerPhone = reader.nextString().ifBlank { null }
+                                                "payment_method" -> paymentMethod = reader.nextString()
                                                 "is_debt" -> isDebt = reader.nextBoolean()
                                                 "debt_paid" -> debtPaid = reader.nextDouble()
+                                                "debt_paid_tm" -> debtPaidTm = reader.nextDouble()
+                                                "debt_paid_ck" -> debtPaidCk = reader.nextDouble()
                                                 "debt_time" -> debtTime = reader.nextLong()
                                                 "calendar_event_id" -> calendarEventId = reader.nextLong()
+                                                "cost_active" -> costActive = reader.nextBoolean()
+                                                "cost_amount" -> costAmount = reader.nextString()
                                                 else -> reader.skipValue()
                                             }
                                         }
@@ -2589,13 +2786,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                                     customerPhone = customerPhone
                                                 )
                                             )
-                                            if (isDebt) {
-                                                val debtObj = JSONObject()
-                                                debtObj.put("is_debt", true)
-                                                debtObj.put("debt_paid", debtPaid)
-                                                debtObj.put("debt_time", debtTime)
-                                                debtObj.put("calendar_event_id", calendarEventId)
-                                                invoiceDebtsMap[id] = debtObj
+                                            val metaObj = JSONObject()
+                                            paymentMethod?.let { metaObj.put("payment_method", it) }
+                                            isDebt?.let { metaObj.put("is_debt", it) }
+                                            debtPaid?.let { metaObj.put("debt_paid", it) }
+                                            debtPaidTm?.let { metaObj.put("debt_paid_tm", it) }
+                                            debtPaidCk?.let { metaObj.put("debt_paid_ck", it) }
+                                            debtTime?.let { metaObj.put("debt_time", it) }
+                                            calendarEventId?.let { metaObj.put("calendar_event_id", it) }
+                                            costActive?.let { metaObj.put("cost_active", it) }
+                                            costAmount?.let { metaObj.put("cost_amount", it) }
+                                            if (metaObj.length() > 0) {
+                                                invoiceDebtsMap[id] = metaObj
                                             }
                                         }
                                     }
@@ -2651,6 +2853,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         var totalAmount = 0.0
                                         var isDraft = false
                                         var invoiceImageUri: String? = null
+                                        var cashPaid: Double? = null
+                                        var transferPaid: Double? = null
                                         while (reader.hasNext()) {
                                             when (reader.nextName()) {
                                                 "id" -> id = reader.nextInt()
@@ -2659,6 +2863,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                                 "totalAmount" -> totalAmount = reader.nextDouble()
                                                 "isDraft" -> isDraft = reader.nextBoolean()
                                                 "invoiceImageUri" -> invoiceImageUri = reader.nextString().ifBlank { null }
+                                                "cash_paid" -> cashPaid = reader.nextDouble()
+                                                "transfer_paid" -> transferPaid = reader.nextDouble()
                                                 else -> reader.skipValue()
                                             }
                                         }
@@ -2675,6 +2881,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                                     invoiceImageUri = invoiceImageUri
                                                 )
                                             )
+                                            if (cashPaid != null || transferPaid != null) {
+                                                importOrderPaymentsMap[id] = Pair(cashPaid, transferPaid)
+                                            }
                                         }
                                     }
                                     reader.endArray()
@@ -2730,7 +2939,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                             }
                                             android.util.JsonToken.NUMBER -> {
                                                 val strVal = reader.nextString()
-                                                if (strVal.contains(".")) {
+                                                if (strVal.contains(".") || strVal.contains("e", ignoreCase = true)) {
                                                     val dVal = strVal.toDoubleOrNull()
                                                     if (dVal != null) importedPrefs[key] = dVal
                                                     else importedPrefs[key] = strVal
@@ -2802,7 +3011,183 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         } else order
                     }
 
-                    // Process Room replacement
+                    // Pause Firestore realtime listeners while applying local restore so stale cloud snapshots cannot overwrite restored balances
+                    val activeRestoreUid = syncManager.activeUserId
+                    if (activeRestoreUid != null) {
+                        syncManager.pauseListenersForLocalRestore()
+                    }
+
+                    // Preserve device-local session/onboarding flags across preference restoration
+                    val preservedDevicePrefs = mutableMapOf<String, Any>()
+                    val deviceKeysToPreserve = setOf(
+                        "has_seen_onboarding_tour",
+                        "has_accepted_privacy_policy",
+                        "has_accepted_privacy_policy_v2",
+                        "has_accepted_privacy_policy_v3",
+                        "has_accepted_privacy_policy_v4",
+                        "has_active_guest_backup",
+                        "guest_backup_store_name",
+                        "has_merged_guest_backup_in_session"
+                    )
+                    for (k in deviceKeysToPreserve) {
+                        prefs.all[k]?.let { preservedDevicePrefs[k] = it }
+                    }
+
+                    val validRestoredInvoiceIds = importedInvoices.map { it.id }.toSet()
+                    val validRestoredOrderIds = resolvedImportOrders.map { it.id }.toSet()
+                    fun extractTrailingEntityId(key: String): Int? {
+                        val clean = key.removeSuffix(MoneySourcePrefs.EXACT_BITS_SUFFIX)
+                        return clean.substringAfterLast("_").toIntOrNull()
+                    }
+                    fun toExactDouble(value: Any): Double? = when (value) {
+                        is Number -> value.toDouble()
+                        else -> value.toString().toDoubleOrNull()
+                    }
+                    fun toSafeBool(value: Any): Boolean = when (value) {
+                        is Boolean -> value
+                        is Number -> value.toInt() != 0
+                        else -> value.toString().lowercase().trim().let { it == "true" || it == "1" }
+                    }
+
+                    // 1. Apply Preferences atomically BEFORE Room transaction so UI recomposition sees exact metadata
+                    val editor = prefs.edit()
+                    if (importedPrefs.isNotEmpty()) {
+                        editor.clear()
+                        // Re-apply preserved device-local flags
+                        for ((k, v) in preservedDevicePrefs) {
+                            when (v) {
+                                is Boolean -> editor.putBoolean(k, v)
+                                is Int -> editor.putInt(k, v)
+                                is Long -> editor.putLong(k, v)
+                                is Float -> editor.putFloat(k, v)
+                                is String -> editor.putString(k, v)
+                            }
+                        }
+
+                        // First pass: write non-exact_bits preferences cleanly with 64-bit Double precision for all financial keys
+                        for ((key, value) in importedPrefs) {
+                            if (key in deviceKeysToPreserve) continue
+                            if (key.endsWith(MoneySourcePrefs.EXACT_BITS_SUFFIX)) continue
+                            if (key.startsWith("invoice_")) {
+                                val invId = extractTrailingEntityId(key)
+                                if (invId != null && invId !in validRestoredInvoiceIds) continue
+                            } else if (key.startsWith("import_order_")) {
+                                val ordId = extractTrailingEntityId(key)
+                                if (ordId != null && ordId !in validRestoredOrderIds) continue
+                            }
+                            when {
+                                key.startsWith("invoice_debt_paid_") -> {
+                                    val num = toExactDouble(value) ?: 0.0
+                                    MoneySourcePrefs.putExactDouble(editor, key, num)
+                                }
+                                key.startsWith("invoice_debt_time_") -> {
+                                    val num = (value as? Number)?.toLong() ?: value.toString().toLongOrNull() ?: 0L
+                                    editor.putLong(key, num)
+                                }
+                                key.startsWith("invoice_calendar_event_") -> {
+                                    val num = (value as? Number)?.toLong() ?: value.toString().toLongOrNull() ?: -1L
+                                    editor.putLong(key, num)
+                                }
+                                key.startsWith("import_order_") || key == MoneySourcePrefs.KEY_MANUAL_CASH || key == MoneySourcePrefs.KEY_MANUAL_ACCOUNT -> {
+                                    val num = toExactDouble(value) ?: 0.0
+                                    MoneySourcePrefs.putExactDouble(editor, key, num)
+                                }
+                                key.startsWith("invoice_debt_") || key.startsWith("invoice_cost_active_") -> {
+                                    editor.putBoolean(key, toSafeBool(value))
+                                }
+                                key == "is_grid_view" || key == "is_dark_mode" || key == "is_auto_backup" || key == "has_initialized_dummy_data" -> {
+                                    editor.putBoolean(key, toSafeBool(value))
+                                }
+                                key == "saved_store_name" || key == "current_language" || key.startsWith("invoice_cost_amount_") || key.startsWith("invoice_payment_method_") -> {
+                                    editor.putString(key, value.toString())
+                                }
+                                else -> {
+                                    when (value) {
+                                        is Boolean -> editor.putBoolean(key, value)
+                                        is Int -> editor.putInt(key, value)
+                                        is Long -> editor.putLong(key, value)
+                                        is Float -> editor.putFloat(key, value)
+                                        is Double -> editor.putFloat(key, value.toFloat())
+                                        is String -> editor.putString(key, value)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Second pass: restore exact 64-bit bits from backup when present (overrides any rounded float)
+                        for ((key, value) in importedPrefs) {
+                            if (!key.endsWith(MoneySourcePrefs.EXACT_BITS_SUFFIX)) continue
+                            val baseKey = key.removeSuffix(MoneySourcePrefs.EXACT_BITS_SUFFIX)
+                            if (baseKey.startsWith("invoice_")) {
+                                val invId = extractTrailingEntityId(baseKey)
+                                if (invId != null && invId !in validRestoredInvoiceIds) continue
+                            } else if (baseKey.startsWith("import_order_")) {
+                                val ordId = extractTrailingEntityId(baseKey)
+                                if (ordId != null && ordId !in validRestoredOrderIds) continue
+                            }
+                            val bits = (value as? Number)?.toLong() ?: value.toString().toLongOrNull() ?: continue
+                            val exactDouble = java.lang.Double.longBitsToDouble(bits)
+                            if (!exactDouble.isNaN() && !exactDouble.isInfinite()) {
+                                MoneySourcePrefs.putExactDouble(editor, baseKey, exactDouble)
+                            }
+                        }
+                    } else {
+                        // Fallback when backup has no shared_preferences section: clear existing invoice & import order prefs
+                        prefs.all.keys.forEach { key ->
+                            if (key.startsWith("invoice_") || key.startsWith("import_order_")) {
+                                editor.remove(key)
+                            }
+                        }
+                        if (newStoreName != null) editor.putString("saved_store_name", newStoreName)
+                        if (newIsAutoBackup != null) editor.putBoolean("is_auto_backup", false)
+                        if (newIsGridView != null) editor.putBoolean("is_grid_view", newIsGridView)
+                        if (newIsDarkMode != null) editor.putBoolean("is_dark_mode", newIsDarkMode)
+                        if (newLanguage != null) editor.putString("current_language", newLanguage)
+                        editor.putBoolean("has_cleaned_initial_mock_products", true)
+                        editor.putBoolean("has_cleaned_initial_mock_categories", true)
+                        editor.putBoolean("has_initialized_dummy_data", true)
+                    }
+
+                    // Overlay authoritative per-invoice financial metadata (exact 64-bit Double)
+                    for ((invId, metaObj) in invoiceDebtsMap) {
+                        if (metaObj.has("payment_method")) editor.putString("invoice_payment_method_$invId", metaObj.getString("payment_method"))
+                        if (metaObj.has("is_debt")) editor.putBoolean("invoice_debt_$invId", metaObj.getBoolean("is_debt"))
+                        if (metaObj.has("debt_paid")) MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_$invId", metaObj.getDouble("debt_paid"))
+                        if (metaObj.has("debt_paid_tm")) MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_tm_$invId", metaObj.getDouble("debt_paid_tm"))
+                        if (metaObj.has("debt_paid_ck")) MoneySourcePrefs.putExactDouble(editor, "invoice_debt_paid_ck_$invId", metaObj.getDouble("debt_paid_ck"))
+                        if (metaObj.has("debt_time")) editor.putLong("invoice_debt_time_$invId", metaObj.getLong("debt_time"))
+                        if (metaObj.has("calendar_event_id")) editor.putLong("invoice_calendar_event_$invId", metaObj.getLong("calendar_event_id"))
+                        if (metaObj.has("cost_active")) editor.putBoolean("invoice_cost_active_$invId", metaObj.getBoolean("cost_active"))
+                        if (metaObj.has("cost_amount")) editor.putString("invoice_cost_amount_$invId", metaObj.getString("cost_amount"))
+                    }
+
+                    // Overlay authoritative per-import-order payment metadata (exact 64-bit Double)
+                    for ((orderId, paymentPair) in importOrderPaymentsMap) {
+                        paymentPair.first?.let { MoneySourcePrefs.putExactDouble(editor, "import_order_cash_paid_$orderId", it) }
+                        paymentPair.second?.let { MoneySourcePrefs.putExactDouble(editor, "import_order_transfer_paid_$orderId", it) }
+                    }
+                    editor.commit()
+
+                    // 2. Compute & commit EXACT Money Source (Tiền mặt & Tài khoản) so displayed balances match the backup 100% with zero rounding error
+                    val (restoredInvoiceCash, restoredInvoiceAccount) = MoneySourcePrefs.computeInvoiceTotals(importedInvoices, prefs)
+                    val restoredManualCash = when {
+                        msCashBalance != null -> msCashBalance!! - restoredInvoiceCash
+                        msManualCash != null -> msManualCash!!
+                        appSettingsManualCash != null -> appSettingsManualCash!!
+                        else -> MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
+                    }
+                    val restoredManualAccount = when {
+                        msAccountBalance != null -> msAccountBalance!! - restoredInvoiceAccount
+                        msManualAccount != null -> msManualAccount!!
+                        appSettingsManualAccount != null -> appSettingsManualAccount!!
+                        else -> MoneySourcePrefs.getExactDouble(prefs, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
+                    }
+                    val moneyCommitEditor = prefs.edit()
+                    MoneySourcePrefs.putExactDouble(moneyCommitEditor, MoneySourcePrefs.KEY_MANUAL_CASH, restoredManualCash)
+                    MoneySourcePrefs.putExactDouble(moneyCommitEditor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, restoredManualAccount)
+                    moneyCommitEditor.commit()
+
+                    // 3. Process Room replacement after preferences are committed
                     db.withTransaction {
                         db.categoryDao().deleteAllCategories()
                         db.productDao().deleteAllProducts()
@@ -2831,104 +3216,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
-                    // Apply Preferences with exact, type-safe casting
-                    val editor = prefs.edit()
-                    if (importedPrefs.isNotEmpty()) {
-                        editor.clear().apply()
-                        for ((key, value) in importedPrefs) {
-                            when {
-                                key.startsWith("invoice_debt_paid_") -> {
-                                    val num = value.toString().toFloatOrNull() ?: 0f
-                                    editor.putFloat(key, num)
-                                }
-                                key.startsWith("invoice_debt_time_") -> {
-                                    val num = value.toString().toLongOrNull() ?: 0L
-                                    editor.putLong(key, num)
-                                }
-                                key.startsWith("invoice_calendar_event_") -> {
-                                    val num = value.toString().toLongOrNull() ?: -1L
-                                    editor.putLong(key, num)
-                                }
-                                key.startsWith("import_order_") || key == "manual_cash_adjustment" || key == "manual_account_adjustment" -> {
-                                    val num = value.toString().toFloatOrNull() ?: 0f
-                                    editor.putFloat(key, num)
-                                }
-                                key.startsWith("invoice_debt_") || key.startsWith("invoice_cost_active_") -> {
-                                    val bool = when (value) {
-                                        is Boolean -> value
-                                        is String -> value.toBoolean()
-                                        is Number -> value.toInt() != 0
-                                        else -> value.toString().lowercase().trim() == "true" || value.toString() == "1"
-                                    }
-                                    editor.putBoolean(key, bool)
-                                }
-                                key == "is_grid_view" || key == "is_dark_mode" || key == "is_auto_backup" || key == "has_initialized_dummy_data" -> {
-                                    val bool = when (value) {
-                                        is Boolean -> value
-                                        is String -> value.toBoolean()
-                                        is Number -> value.toInt() != 0
-                                        else -> value.toString().lowercase().trim() == "true" || value.toString() == "1"
-                                    }
-                                    editor.putBoolean(key, bool)
-                                }
-                                key == "saved_store_name" || key == "current_language" || key.startsWith("invoice_cost_amount_") -> {
-                                    editor.putString(key, value.toString())
-                                }
-                                else -> {
-                                    // Default generic fallback with safe types
-                                    when (value) {
-                                        is Boolean -> editor.putBoolean(key, value)
-                                        is Int -> editor.putInt(key, value)
-                                        is Long -> editor.putLong(key, value)
-                                        is Float -> editor.putFloat(key, value)
-                                        is Double -> editor.putFloat(key, value.toFloat())
-                                        is String -> editor.putString(key, value)
-                                    }
-                                }
-                            }
-                        }
-                        editor.apply()
-                    } else {
-                        // Fallback: Parse Settings from app_settings
-                        // Clear existing invoice-specific debt preferences to start fresh
-                        prefs.all.keys.forEach { key ->
-                            if (key.startsWith("invoice_debt_") || key.startsWith("invoice_calendar_event_") || key.startsWith("invoice_cost_")) {
-                                editor.remove(key)
-                            }
-                        }
-                        // Write imported debt preferences
-                        for ((invId, debtObj) in invoiceDebtsMap) {
-                            editor.putBoolean("invoice_debt_$invId", debtObj.optBoolean("is_debt", false))
-                            editor.putFloat("invoice_debt_paid_$invId", debtObj.optDouble("debt_paid", 0.0).toFloat())
-                            editor.putLong("invoice_debt_time_$invId", debtObj.optLong("debt_time", 0L))
-                            editor.putLong("invoice_calendar_event_$invId", debtObj.optLong("calendar_event_id", -1L))
-                        }
-                        editor.putBoolean("has_cleaned_initial_mock_products", true)
-                        editor.putBoolean("has_cleaned_initial_mock_categories", true)
-                        editor.putBoolean("has_initialized_dummy_data", true)
-                        editor.apply()
-
-                        withContext(kotlinx.coroutines.Dispatchers.Main) {
-                            if (newStoreName != null) setStoreName(newStoreName)
-                            if (newIsAutoBackup != null) prefs.edit().putBoolean("is_auto_backup", false).apply()
-                            if (newIsGridView != null) setGridView(newIsGridView)
-                            if (newIsDarkMode != null) setDarkMode(newIsDarkMode)
-                            if (newLanguage != null) setLanguage(newLanguage)
-                            prefs.edit().putBoolean("has_initialized_dummy_data", true).apply()
-                            clearCart()
-                        }
-                    }
-
-                    // Update live MainViewModel flows to reflect imported preferences
+                    // 4. Update ALL live MainViewModel StateFlows immediately (including exact Money Source Tiền mặt & Tài khoản!)
                     withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        setStoreName(prefs.getString("saved_store_name", "") ?: "")
-                        setGridView(prefs.getBoolean("is_grid_view", false))
-                        setDarkMode(prefs.getBoolean("is_dark_mode", false))
-                        setLanguage(prefs.getString("current_language", "Tiếng Việt") ?: "Tiếng Việt")
+                        val restoredStoreName = prefs.getString("saved_store_name", "") ?: ""
+                        val restoredGridView = prefs.getBoolean("is_grid_view", false)
+                        val restoredDarkMode = prefs.getBoolean("is_dark_mode", false)
+                        val restoredLang = Translator.normalizeLanguage(prefs.getString("current_language", "Tiếng Việt") ?: "Tiếng Việt")
+
+                        storeName.value = restoredStoreName
+                        isGridView.value = restoredGridView
+                        isDarkMode.value = restoredDarkMode
+                        currentLanguage.value = restoredLang
+                        Translator.currentLanguageState.value = restoredLang
+                        manualCashAdjustment.value = restoredManualCash
+                        manualAccountAdjustment.value = restoredManualAccount
+                        bumpMoneySourceRevision()
                         clearCart()
                     }
-                    if (syncManager.activeUserId != null) {
-                        syncManager.syncAllDataNow()
+
+                    // 5. If signed into an account, replace cloud data cleanly with the restored local backup and re-attach listeners
+                    if (activeRestoreUid != null) {
+                        syncManager.replaceCloudWithLocalData(activeRestoreUid)
                     }
                 }
 
