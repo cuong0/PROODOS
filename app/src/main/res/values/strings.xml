@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Proodos</string>
+    <string name="privacy_policy_url" formatted="false" translatable="false">https://sites.google.com/view/proodos-chnhschbomt/trang-ch%E1%BB%A7</string>
 </resources>

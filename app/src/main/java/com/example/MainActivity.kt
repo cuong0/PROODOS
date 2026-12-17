@@ -48,6 +48,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            LaunchedEffect(Unit) {
+                viewModel.attemptSilentRestoreOnStartup(this@MainActivity)
+            }
+
             LaunchedEffect(pendingAction) {
                 if (pendingAction == "ACTION_SHOW_BACKUP") {
                     viewModel.selectTab(MainTab.CAI_DAT)

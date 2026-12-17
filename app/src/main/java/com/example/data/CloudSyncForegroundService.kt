@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -15,7 +17,6 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
-import com.example.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,6 +52,25 @@ class CloudSyncForegroundService : Service() {
 
         fun isRunning(): Boolean = isServiceRunning.get()
 
+        /**
+         * Verifies runtime POST_NOTIFICATIONS permission on Android 13+ (API 33+)
+         * before posting or updating sync progress notifications.
+         */
+        fun hasNotificationPermission(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                try {
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) == PackageManager.PERMISSION_GRANTED
+                } catch (_: Exception) {
+                    false
+                }
+            } else {
+                true
+            }
+        }
+
         fun ensureStarted(context: Context) {
             val appCtx = context.applicationContext
             if (isServiceRunning.get()) return
@@ -59,6 +79,8 @@ class CloudSyncForegroundService : Service() {
             }
             try {
                 ContextCompat.startForegroundService(appCtx, intent)
+            } catch (se: SecurityException) {
+                Log.w(TAG, "SecurityException starting CloudSyncForegroundService; sync continues in background", se)
             } catch (e: Exception) {
                 // On Android 12+, ForegroundServiceStartNotAllowedException can be thrown
                 // if triggered from a background-only event. Log and allow coroutine to proceed.
@@ -79,6 +101,8 @@ class CloudSyncForegroundService : Service() {
                     }
                     try {
                         appCtx.startService(updateIntent)
+                    } catch (se: SecurityException) {
+                        Log.w(TAG, "SecurityException refreshing foreground sync notification", se)
                     } catch (e: Exception) {
                         Log.w(TAG, "Unable to refresh foreground sync notification", e)
                     }
@@ -92,6 +116,8 @@ class CloudSyncForegroundService : Service() {
             val appCtx = context.applicationContext
             try {
                 appCtx.stopService(Intent(appCtx, CloudSyncForegroundService::class.java))
+            } catch (se: SecurityException) {
+                Log.w(TAG, "SecurityException stopping CloudSyncForegroundService", se)
             } catch (e: Exception) {
                 Log.w(TAG, "Unable to stop CloudSyncForegroundService", e)
             }
@@ -130,17 +156,24 @@ class CloudSyncForegroundService : Service() {
     }
 
     private fun promoteToForeground(message: String?, showImmediately: Boolean) {
-        val notification = buildNotification(message, showImmediately)
+        val canPostNotification = hasNotificationPermission(this)
+        if (!canPostNotification) {
+            Log.i(TAG, "POST_NOTIFICATIONS not granted; promoting dataSync service silently")
+        }
         val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else {
             0
         }
         try {
+            val notification = buildNotification(message, showImmediately = showImmediately && canPostNotification)
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+        } catch (se: SecurityException) {
+            Log.w(TAG, "SecurityException while calling startForeground; stopping foreground wrapper safely", se)
+            stopServiceCleanly(null)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to promote CloudSyncForegroundService to foreground", e)
-            stopSelf()
+            stopServiceCleanly(null)
         }
     }
 
@@ -199,12 +232,25 @@ class CloudSyncForegroundService : Service() {
     }
 
     private fun updateNotification(message: String?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         try {
-            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (!notificationManager.areNotificationsEnabled()) {
+                return
+            }
             notificationManager.notify(
                 NOTIFICATION_ID,
                 buildNotification(message, showImmediately = !isAppInForeground.get())
             )
+        } catch (se: SecurityException) {
+            Log.w(TAG, "Notification permission denied while updating sync notification", se)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to update sync notification", e)
         }
@@ -250,30 +296,42 @@ class CloudSyncForegroundService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Đồng bộ hóa đám mây",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Giữ tiến trình đồng bộ hóa dữ liệu lên đám mây chạy ổn định ở chế độ nền cho đến khi hoàn tất"
-                setShowBadge(false)
+            try {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Đồng bộ hóa đám mây",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Giữ tiến trình đồng bộ hóa dữ liệu lên đám mây chạy ổn định ở chế độ nền cho đến khi hoàn tất"
+                    setShowBadge(false)
+                }
+                val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                notificationManager?.createNotificationChannel(channel)
+            } catch (se: SecurityException) {
+                Log.w(TAG, "SecurityException creating sync notification channel", se)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to create sync notification channel", e)
             }
-            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            notificationManager.createNotificationChannel(channel)
         }
     }
 
     private fun stopServiceCleanly(startId: Int?) {
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (se: SecurityException) {
+            Log.w(TAG, "SecurityException stopping foreground state", se)
         } catch (e: Exception) {
             Log.w(TAG, "Error stopping foreground state", e)
         }
         isServiceRunning.set(false)
-        if (startId != null) {
-            stopSelf(startId)
-        } else {
-            stopSelf()
+        try {
+            if (startId != null) {
+                stopSelf(startId)
+            } else {
+                stopSelf()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error stopping CloudSyncForegroundService", e)
         }
     }
 

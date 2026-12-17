@@ -616,10 +616,15 @@ fun PosApp(viewModel: MainViewModel) {
                         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
                             perms.add(android.Manifest.permission.POST_NOTIFICATIONS)
                         }
-                        try {
-                            firstLaunchPermissionsLauncher.launch(perms.toTypedArray())
-                        } catch (_: Exception) {
+                        val missingPerms = perms.filter { !RuntimePermissionHelper.hasPermission(context, it) }
+                        if (missingPerms.isEmpty()) {
                             viewModel.startOnboardingAfterPermissions()
+                        } else {
+                            try {
+                                firstLaunchPermissionsLauncher.launch(missingPerms.toTypedArray())
+                            } catch (_: Exception) {
+                                viewModel.startOnboardingAfterPermissions()
+                            }
                         }
                     },
                     onCancel = {
@@ -1510,7 +1515,7 @@ fun InvoicesTab(viewModel: MainViewModel) {
                         
                         // Report Results
                         val contextPrefs = LocalContext.current
-                        val prefs = remember(contextPrefs) { contextPrefs.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE) }
+                        val prefs = remember(contextPrefs) { SecurePrefsHelper.getAppPrefs(contextPrefs) }
                         
                         val reportStats = remember(confirmedDateRange, invoices) {
                             val range = confirmedDateRange
@@ -1685,7 +1690,7 @@ fun InvoicesTab(viewModel: MainViewModel) {
                     val isDayVisible = visibleDayProfits[dateHeader] == true
                     item(key = "header_$dateHeader") {
                         val context = LocalContext.current
-                        val prefs = remember(context) { context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE) }
+                        val prefs = remember(context) { SecurePrefsHelper.getAppPrefs(context) }
                         val totalDayProfit = list.sumOf { invoiceWithItems ->
                             val invId = invoiceWithItems.invoice.id
                             val isCostActive = prefs.getBoolean("invoice_cost_active_$invId", false)
@@ -1774,7 +1779,7 @@ fun InvoiceHistoryCard(
 ) {
     val inv = invoiceWithItems.invoice
     val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember { SecurePrefsHelper.getAppPrefs(context) }
     val isDebt = prefs.getBoolean("invoice_debt_${inv.id}", false)
     val cardBg = if (isDebt) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surface
 
@@ -1865,7 +1870,7 @@ fun ManagementTab(viewModel: MainViewModel) {
     val invoices by viewModel.invoices.collectAsStateWithLifecycle()
     val moneySourceRev by viewModel.moneySourceRevision.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val prefs = remember(context) { context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember(context) { SecurePrefsHelper.getAppPrefs(context) }
 
     val (tongTienMat, tongTaiKhoan) = remember(invoices, moneySourceRev) {
         MoneySourcePrefs.computeInvoiceTotals(invoices.map { it.invoice }, prefs)
@@ -2444,29 +2449,187 @@ fun SettingsTab(viewModel: MainViewModel) {
     var showBackupBeforeDeletePrompt by remember { mutableStateOf(false) }
     var showCancelBackupConfirm by remember { mutableStateOf(false) }
     var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingBackupExportUri by remember { mutableStateOf<Uri?>(null) }
+    var showNotifRationaleDialog by remember { mutableStateOf(false) }
+    var showNotifDeniedDialog by remember { mutableStateOf(false) }
+
+    val startBackupExport: (Uri) -> Unit = { targetUri ->
+        viewModel.exportBackup(context, targetUri) { _, msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        }
+    }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { _ -> }
+    ) { isGranted ->
+        val uriToExport = pendingBackupExportUri
+        if (isGranted) {
+            pendingBackupExportUri = null
+            if (uriToExport != null) {
+                startBackupExport(uriToExport)
+            }
+        } else {
+            showNotifDeniedDialog = true
+        }
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
-                androidx.core.content.ContextCompat.checkSelfPermission(
-                    context,
-                    android.Manifest.permission.POST_NOTIFICATIONS
-                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-            ) {
-                try {
-                    notifPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                } catch (_: Exception) {}
-            }
-            viewModel.exportBackup(context, uri) { success, msg ->
-                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            if (RuntimePermissionHelper.hasNotificationPermission(context)) {
+                startBackupExport(uri)
+            } else {
+                pendingBackupExportUri = uri
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    if (RuntimePermissionHelper.shouldShowRationale(context, android.Manifest.permission.POST_NOTIFICATIONS)) {
+                        showNotifRationaleDialog = true
+                    } else {
+                        try {
+                            notifPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                        } catch (_: Exception) {
+                            pendingBackupExportUri = null
+                            startBackupExport(uri)
+                        }
+                    }
+                } else {
+                    pendingBackupExportUri = null
+                    startBackupExport(uri)
+                }
             }
         }
+    }
+
+    if (showNotifRationaleDialog) {
+        PermissionRationaleDialog(
+            title = "Cần quyền Thông báo".t(),
+            message = "Ứng dụng cần quyền gửi thông báo để hiển thị tiến trình sao lưu dữ liệu và báo khi quá trình hoàn tất.".t(),
+            confirmLabel = "Tiếp tục".t(),
+            dismissLabel = "Tiếp tục sao lưu".t(),
+            onConfirm = {
+                showNotifRationaleDialog = false
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    try {
+                        notifPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                    } catch (_: Exception) {
+                        val uriToExport = pendingBackupExportUri
+                        pendingBackupExportUri = null
+                        if (uriToExport != null) startBackupExport(uriToExport)
+                    }
+                }
+            },
+            onDismiss = {
+                showNotifRationaleDialog = false
+                val uriToExport = pendingBackupExportUri
+                pendingBackupExportUri = null
+                if (uriToExport != null) startBackupExport(uriToExport)
+            }
+        )
+    }
+
+    if (showNotifDeniedDialog) {
+        PermissionDeniedSettingsDialog(
+            title = "Quyền Thông báo đang tắt".t(),
+            message = "Thông báo tiến trình sao lưu sẽ không hiển thị trên thanh trạng thái. Quá trình sao lưu vẫn hoạt động bình thường, hoặc bạn có thể mở Cài đặt để bật thông báo.".t(),
+            dismissLabel = "Tiếp tục sao lưu".t(),
+            onOpenSettings = {
+                showNotifDeniedDialog = false
+                RuntimePermissionHelper.openAppSettings(context)
+                val uriToExport = pendingBackupExportUri
+                pendingBackupExportUri = null
+                if (uriToExport != null) startBackupExport(uriToExport)
+            },
+            onDismiss = {
+                showNotifDeniedDialog = false
+                val uriToExport = pendingBackupExportUri
+                pendingBackupExportUri = null
+                if (uriToExport != null) startBackupExport(uriToExport)
+            }
+        )
+    }
+
+    var pendingSyncNotificationAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var showSyncNotifRationaleDialog by remember { mutableStateOf(false) }
+    var showSyncNotifDeniedDialog by remember { mutableStateOf(false) }
+
+    val syncNotifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        val actionToRun = pendingSyncNotificationAction
+        if (isGranted) {
+            pendingSyncNotificationAction = null
+            actionToRun?.invoke()
+        } else {
+            showSyncNotifDeniedDialog = true
+        }
+    }
+
+    val runWithSyncNotificationPermission: (() -> Unit) -> Unit = { syncAction ->
+        if (RuntimePermissionHelper.hasNotificationPermission(context)) {
+            syncAction()
+        } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            pendingSyncNotificationAction = syncAction
+            if (RuntimePermissionHelper.shouldShowRationale(context, android.Manifest.permission.POST_NOTIFICATIONS)) {
+                showSyncNotifRationaleDialog = true
+            } else {
+                try {
+                    syncNotifPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: Exception) {
+                    pendingSyncNotificationAction = null
+                    syncAction()
+                }
+            }
+        } else {
+            syncAction()
+        }
+    }
+
+    if (showSyncNotifRationaleDialog) {
+        PermissionRationaleDialog(
+            title = "Cần quyền Thông báo".t(),
+            message = "Ứng dụng cần quyền gửi thông báo để hiển thị tiến trình đồng bộ dữ liệu đám mây ở chế độ nền và báo khi hoàn tất.".t(),
+            confirmLabel = "Tiếp tục".t(),
+            dismissLabel = "Tiếp tục đồng bộ".t(),
+            onConfirm = {
+                showSyncNotifRationaleDialog = false
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    try {
+                        syncNotifPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                    } catch (_: Exception) {
+                        val actionToRun = pendingSyncNotificationAction
+                        pendingSyncNotificationAction = null
+                        actionToRun?.invoke()
+                    }
+                }
+            },
+            onDismiss = {
+                showSyncNotifRationaleDialog = false
+                val actionToRun = pendingSyncNotificationAction
+                pendingSyncNotificationAction = null
+                actionToRun?.invoke()
+            }
+        )
+    }
+
+    if (showSyncNotifDeniedDialog) {
+        PermissionDeniedSettingsDialog(
+            title = "Quyền Thông báo đang tắt".t(),
+            message = "Thông báo tiến trình đồng bộ nền sẽ không hiển thị trên thanh trạng thái. Quá trình đồng bộ dữ liệu vẫn hoạt động bình thường, hoặc bạn có thể mở Cài đặt để bật thông báo.".t(),
+            dismissLabel = "Tiếp tục đồng bộ".t(),
+            onOpenSettings = {
+                showSyncNotifDeniedDialog = false
+                RuntimePermissionHelper.openAppSettings(context)
+                val actionToRun = pendingSyncNotificationAction
+                pendingSyncNotificationAction = null
+                actionToRun?.invoke()
+            },
+            onDismiss = {
+                showSyncNotifDeniedDialog = false
+                val actionToRun = pendingSyncNotificationAction
+                pendingSyncNotificationAction = null
+                actionToRun?.invoke()
+            }
+        )
     }
 
     val importLauncher = rememberLauncherForActivityResult(
@@ -2526,17 +2689,19 @@ fun SettingsTab(viewModel: MainViewModel) {
                     syncState = syncState,
                     showLabel = true,
                     onClick = {
-                        viewModel.syncAllDataNow(
-                            onProgress = { _, _ -> },
-                            onComplete = { success ->
-                                Toast.makeText(
-                                    context,
-                                    if (success) "Dữ liệu đã được đồng bộ trực tuyến an toàn!".t()
-                                    else "Đồng bộ hóa thất bại, vui lòng kiểm tra kết nối mạng".t(),
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        )
+                        runWithSyncNotificationPermission {
+                            viewModel.syncAllDataNow(
+                                onProgress = { _, _ -> },
+                                onComplete = { success ->
+                                    Toast.makeText(
+                                        context,
+                                        if (success) "Dữ liệu đã được đồng bộ trực tuyến an toàn!".t()
+                                        else "Đồng bộ hóa thất bại, vui lòng kiểm tra kết nối mạng".t(),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            )
+                        }
                     }
                 )
             }
@@ -2597,11 +2762,13 @@ fun SettingsTab(viewModel: MainViewModel) {
                     confirmButton = {
                         Button(
                             onClick = {
-                                isSyncingDeviceData = true
-                                viewModel.mergeDeviceDataIntoAccount(context) { success, message ->
-                                    isSyncingDeviceData = false
-                                    showSyncDeviceDataConfirm = false
-                                    Toast.makeText(context, message.t(), Toast.LENGTH_LONG).show()
+                                runWithSyncNotificationPermission {
+                                    isSyncingDeviceData = true
+                                    viewModel.mergeDeviceDataIntoAccount(context) { success, message ->
+                                        isSyncingDeviceData = false
+                                        showSyncDeviceDataConfirm = false
+                                        Toast.makeText(context, message.t(), Toast.LENGTH_LONG).show()
+                                    }
                                 }
                             },
                             enabled = !isSyncingDeviceData,
@@ -2639,7 +2806,7 @@ fun SettingsTab(viewModel: MainViewModel) {
                     },
                     text = {
                         Text(
-                            text = "Bạn có chắc chắn muốn đăng xuất tài khoản này không? Tất cả dữ liệu của bạn luôn được đồng bộ hóa an toàn trên đám mây và sẽ hiển thị đầy đủ trên mọi thiết bị khi bạn đăng nhập lại.".t(),
+                            text = "Bạn có chắc chắn muốn đăng xuất tài khoản này không? Tất cả dữ liệu của bạn luôn được đồng bộ hóa an toàn trên đám mây và tự động tải về đầy đủ trên mọi thiết bị khi bạn đăng nhập lại.".t(),
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             lineHeight = 18.sp
@@ -4408,6 +4575,10 @@ fun saveDebtCalendarEvent(
     onSuccess: (Long) -> Unit,
     onFailure: (String) -> Unit
 ) {
+    if (!RuntimePermissionHelper.hasCalendarPermissions(context)) {
+        onFailure("Thiếu quyền truy cập Lịch".t())
+        return
+    }
     try {
         val cr = context.contentResolver
         
@@ -4560,7 +4731,7 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
             val invoice = combined.invoice
             val items = combined.items
 
-            val prefs = remember { context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE) }
+            val prefs = remember { SecurePrefsHelper.getAppPrefs(context) }
             val debtKey = "invoice_debt_${invoice.id}"
             val timeKey = "invoice_debt_time_${invoice.id}"
             val eventIdKey = "invoice_calendar_event_${invoice.id}"
@@ -4603,27 +4774,80 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
             var selectedMonth by remember { mutableStateOf(calendar.get(java.util.Calendar.MONTH)) }
             var selectedDay by remember { mutableStateOf(calendar.get(java.util.Calendar.DAY_OF_MONTH)) }
 
-            val calendarPermissionLauncher = rememberLauncherForActivityResult(
-                contract = ActivityResultContracts.RequestMultiplePermissions()
-            ) { permissions ->
-                val readGranted = permissions[android.Manifest.permission.READ_CALENDAR] ?: false
-                val writeGranted = permissions[android.Manifest.permission.WRITE_CALENDAR] ?: false
-                if (readGranted && writeGranted) {
-                    Toast.makeText(context, "Quyền lịch đã được cấp. Hãy nhấn 'Lưu lịch hẹn' một lần nữa để lưu.".t(), Toast.LENGTH_SHORT).show()
+            var showCalendarRationaleDialog by remember { mutableStateOf(false) }
+            var showCalendarDeniedDialog by remember { mutableStateOf(false) }
+
+            val executeSaveDebtCalendarEvent: () -> Unit = {
+                if (RuntimePermissionHelper.hasCalendarPermissions(context)) {
+                    val targetCal = java.util.Calendar.getInstance().apply {
+                        set(java.util.Calendar.YEAR, selectedYear)
+                        set(java.util.Calendar.MONTH, selectedMonth)
+                        set(java.util.Calendar.DAY_OF_MONTH, selectedDay)
+                        set(java.util.Calendar.HOUR_OF_DAY, selectedHour)
+                        set(java.util.Calendar.MINUTE, selectedMinute)
+                        set(java.util.Calendar.SECOND, 0)
+                        set(java.util.Calendar.MILLISECOND, 0)
+                    }
+                    saveDebtCalendarEvent(
+                        context = context,
+                        customerName = invoice.displayCustomerName.ifBlank { "Khách lẻ".t() },
+                        invoiceId = invoice.id,
+                        timeMillis = targetCal.timeInMillis,
+                        onSuccess = { newId ->
+                            prefs.edit().putLong(eventIdKey, newId).apply()
+                            viewModel.updateInvoiceMetadata(invoice.id, calendarEventId = newId)
+                            Toast.makeText(context, "Đã lưu lịch hẹn thanh toán vào lịch máy!".t(), Toast.LENGTH_LONG).show()
+                        },
+                        onFailure = { err ->
+                            Toast.makeText(context, "Lưu thất bại: ".t() + err, Toast.LENGTH_LONG).show()
+                        }
+                    )
                 } else {
-                    Toast.makeText(context, "Không thể lưu lịch hẹn vì thiếu quyền truy cập lịch.".t(), Toast.LENGTH_SHORT).show()
+                    showCalendarDeniedDialog = true
                 }
             }
 
-            val hasReadPermission = androidx.core.content.ContextCompat.checkSelfPermission(
-                context,
-                android.Manifest.permission.READ_CALENDAR
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            val calendarPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestMultiplePermissions()
+            ) { permissions ->
+                val readGranted = permissions[android.Manifest.permission.READ_CALENDAR] == true ||
+                    RuntimePermissionHelper.hasPermission(context, android.Manifest.permission.READ_CALENDAR)
+                val writeGranted = permissions[android.Manifest.permission.WRITE_CALENDAR] == true ||
+                    RuntimePermissionHelper.hasPermission(context, android.Manifest.permission.WRITE_CALENDAR)
+                if (readGranted && writeGranted) {
+                    executeSaveDebtCalendarEvent()
+                } else {
+                    showCalendarDeniedDialog = true
+                }
+            }
 
-            val hasWritePermission = androidx.core.content.ContextCompat.checkSelfPermission(
-                context,
-                android.Manifest.permission.WRITE_CALENDAR
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (showCalendarRationaleDialog) {
+                PermissionRationaleDialog(
+                    title = "Cần quyền truy cập Lịch".t(),
+                    message = "Ứng dụng cần quyền đọc và ghi Lịch để tự động tạo sự kiện nhắc hẹn thu hồi công nợ trên thiết bị của bạn.".t(),
+                    onConfirm = {
+                        showCalendarRationaleDialog = false
+                        try {
+                            calendarPermissionLauncher.launch(RuntimePermissionHelper.CALENDAR_PERMISSIONS)
+                        } catch (_: Exception) {
+                            showCalendarDeniedDialog = true
+                        }
+                    },
+                    onDismiss = { showCalendarRationaleDialog = false }
+                )
+            }
+
+            if (showCalendarDeniedDialog) {
+                PermissionDeniedSettingsDialog(
+                    title = "Quyền Lịch bị từ chối".t(),
+                    message = "Ứng dụng chưa được cấp quyền truy cập Lịch nên không thể lưu nhắc hẹn tự động. Bạn có thể mở Cài đặt ứng dụng để cấp quyền bất cứ lúc nào.".t(),
+                    onOpenSettings = {
+                        showCalendarDeniedDialog = false
+                        RuntimePermissionHelper.openAppSettings(context)
+                    },
+                    onDismiss = { showCalendarDeniedDialog = false }
+                )
+            }
 
             Box(
                 modifier = Modifier
@@ -5081,38 +5305,16 @@ fun InvoiceDetailScreen(viewModel: MainViewModel) {
                             
                             Button(
                                 onClick = {
-                                    if (hasReadPermission && hasWritePermission) {
-                                        val targetCal = java.util.Calendar.getInstance().apply {
-                                            set(java.util.Calendar.YEAR, selectedYear)
-                                            set(java.util.Calendar.MONTH, selectedMonth)
-                                            set(java.util.Calendar.DAY_OF_MONTH, selectedDay)
-                                            set(java.util.Calendar.HOUR_OF_DAY, selectedHour)
-                                            set(java.util.Calendar.MINUTE, selectedMinute)
-                                            set(java.util.Calendar.SECOND, 0)
-                                            set(java.util.Calendar.MILLISECOND, 0)
-                                        }
-                                        
-                                        saveDebtCalendarEvent(
-                                            context = context,
-                                            customerName = invoice.displayCustomerName.ifBlank { "Khách lẻ".t() },
-                                            invoiceId = invoice.id,
-                                            timeMillis = targetCal.timeInMillis,
-                                            onSuccess = { newId ->
-                                                prefs.edit().putLong(eventIdKey, newId).apply()
-                                                viewModel.updateInvoiceMetadata(invoice.id, calendarEventId = newId)
-                                                Toast.makeText(context, "Đã lưu lịch hẹn thanh toán vào lịch máy!".t(), Toast.LENGTH_LONG).show()
-                                            },
-                                            onFailure = { err ->
-                                                Toast.makeText(context, "Lưu thất bại: ".t() + err, Toast.LENGTH_LONG).show()
-                                            }
-                                        )
+                                    if (RuntimePermissionHelper.hasCalendarPermissions(context)) {
+                                        executeSaveDebtCalendarEvent()
+                                    } else if (RuntimePermissionHelper.shouldShowRationaleForAny(context, RuntimePermissionHelper.CALENDAR_PERMISSIONS)) {
+                                        showCalendarRationaleDialog = true
                                     } else {
-                                        calendarPermissionLauncher.launch(
-                                            arrayOf(
-                                                android.Manifest.permission.READ_CALENDAR,
-                                                android.Manifest.permission.WRITE_CALENDAR
-                                            )
-                                        )
+                                        try {
+                                            calendarPermissionLauncher.launch(RuntimePermissionHelper.CALENDAR_PERMISSIONS)
+                                        } catch (_: Exception) {
+                                            showCalendarDeniedDialog = true
+                                        }
                                     }
                                 },
                                 modifier = Modifier
@@ -7424,7 +7626,7 @@ fun CustomersListScreen(viewModel: MainViewModel) {
         currentAccount?.qrCodeUrl?.takeIf { it.isNotBlank() }
             ?: AccountAuthManager.getActiveAccount(context)?.qrCodeUrl.orEmpty()
     }
-    val prefs = remember { context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember { SecurePrefsHelper.getAppPrefs(context) }
     var searchQuery by remember { mutableStateOf("") }
     var expandedCustomerName by remember { mutableStateOf<String?>(null) }
     var showRenameDialogForCustomer by remember { mutableStateOf<String?>(null) }
@@ -8082,7 +8284,7 @@ fun DebtManagementScreen(viewModel: MainViewModel) {
     val invoices by viewModel.invoices.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
-    val prefs = remember { context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember { SecurePrefsHelper.getAppPrefs(context) }
     var refreshTrigger by remember { mutableStateOf(0) }
 
     val scrollPosition = viewModel.getScrollPosition("debt_management")
@@ -8706,8 +8908,8 @@ fun DebtManagementScreen(viewModel: MainViewModel) {
                                     calendarEventId = -1L
                                 )
                                 
-                                // Try to delete calendar event if one was stored
-                                if (eventId != -1L) {
+                                // Try to delete calendar event if one was stored and permission is granted
+                                if (eventId != -1L && RuntimePermissionHelper.hasPermission(context, android.Manifest.permission.WRITE_CALENDAR)) {
                                     try {
                                         val cr = context.contentResolver
                                         val uri = android.content.ContentUris.withAppendedId(
@@ -8715,6 +8917,8 @@ fun DebtManagementScreen(viewModel: MainViewModel) {
                                             eventId
                                         )
                                         cr.delete(uri, null, null)
+                                    } catch (e: SecurityException) {
+                                        e.printStackTrace()
                                     } catch (e: Exception) {
                                         e.printStackTrace()
                                     }
@@ -9665,7 +9869,7 @@ fun CreateImportOrderDialog(
     val supplierFocusRequester = remember { FocusRequester() }
     val cashFocusRequester = remember { FocusRequester() }
     val bankTransferFocusRequester = remember { FocusRequester() }
-    val prefs = remember(context) { context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember(context) { SecurePrefsHelper.getAppPrefs(context) }
 
     val invoices by viewModel.invoices.collectAsStateWithLifecycle()
     val moneySourceRev by viewModel.moneySourceRevision.collectAsStateWithLifecycle()
@@ -12622,38 +12826,43 @@ fun OriginalInvoiceFloatingButton(
         }
     }
 
+    var showCameraRationaleDialog by remember { mutableStateOf(false) }
+    var showCameraDeniedDialog by remember { mutableStateOf(false) }
+
+    val launchCameraSafely: () -> Unit = {
+        try {
+            val tempFile = File(context.cacheDir, "invoice_cam_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
+            cameraTempUri = uri
+            cameraLauncher.launch(uri)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            Toast.makeText(context, "Lỗi máy ảnh: " + e.localizedMessage, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // Camera permission launcher
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted: Boolean ->
         if (isGranted) {
-            try {
-                val tempFile = File(context.cacheDir, "invoice_cam_${System.currentTimeMillis()}.jpg")
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
-                cameraTempUri = uri
-                cameraLauncher.launch(uri)
-            } catch (e: Exception) {
-                e.printStackTrace()
-                Toast.makeText(context, "Lỗi máy ảnh: " + e.localizedMessage, Toast.LENGTH_SHORT).show()
-            }
+            launchCameraSafely()
         } else {
-            Toast.makeText(context, "Vui lòng cấp quyền máy ảnh để chụp ảnh hóa đơn".t(), Toast.LENGTH_LONG).show()
+            showCameraDeniedDialog = true
         }
     }
 
     val startCamera = {
-        if (androidx.core.content.ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            try {
-                val tempFile = File(context.cacheDir, "invoice_cam_${System.currentTimeMillis()}.jpg")
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
-                cameraTempUri = uri
-                cameraLauncher.launch(uri)
-            } catch (e: Exception) {
-                e.printStackTrace()
-                Toast.makeText(context, "Lỗi máy ảnh: " + e.localizedMessage, Toast.LENGTH_SHORT).show()
-            }
+        if (RuntimePermissionHelper.hasCameraPermission(context)) {
+            launchCameraSafely()
+        } else if (RuntimePermissionHelper.shouldShowRationale(context, Manifest.permission.CAMERA)) {
+            showCameraRationaleDialog = true
         } else {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            try {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            } catch (_: Exception) {
+                showCameraDeniedDialog = true
+            }
         }
     }
 
@@ -12909,6 +13118,34 @@ fun OriginalInvoiceFloatingButton(
             }
         )
     }
+
+    if (showCameraRationaleDialog) {
+        PermissionRationaleDialog(
+            title = "Cần quyền máy ảnh".t(),
+            message = "Ứng dụng cần quyền máy ảnh để chụp ảnh hóa đơn gốc và lưu kèm vào đơn nhập hàng.".t(),
+            onConfirm = {
+                showCameraRationaleDialog = false
+                try {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                } catch (_: Exception) {
+                    showCameraDeniedDialog = true
+                }
+            },
+            onDismiss = { showCameraRationaleDialog = false }
+        )
+    }
+
+    if (showCameraDeniedDialog) {
+        PermissionDeniedSettingsDialog(
+            title = "Quyền máy ảnh bị từ chối".t(),
+            message = "Bạn đã từ chối quyền máy ảnh nên chưa thể chụp ảnh hóa đơn. Bạn vẫn có thể chọn ảnh từ thư viện hoặc mở Cài đặt để cấp quyền máy ảnh.".t(),
+            onOpenSettings = {
+                showCameraDeniedDialog = false
+                RuntimePermissionHelper.openAppSettings(context)
+            },
+            onDismiss = { showCameraDeniedDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -12942,38 +13179,43 @@ fun OriginalInvoiceTopBarAction(
         }
     }
 
+    var showCameraRationaleDialog by remember { mutableStateOf(false) }
+    var showCameraDeniedDialog by remember { mutableStateOf(false) }
+
+    val launchCameraSafely: () -> Unit = {
+        try {
+            val tempFile = File(context.cacheDir, "invoice_cam_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
+            cameraTempUri = uri
+            cameraLauncher.launch(uri)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            Toast.makeText(context, "Lỗi máy ảnh: " + e.localizedMessage, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // Camera permission launcher
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted: Boolean ->
         if (isGranted) {
-            try {
-                val tempFile = File(context.cacheDir, "invoice_cam_${System.currentTimeMillis()}.jpg")
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
-                cameraTempUri = uri
-                cameraLauncher.launch(uri)
-            } catch (e: Exception) {
-                e.printStackTrace()
-                Toast.makeText(context, "Lỗi máy ảnh: " + e.localizedMessage, Toast.LENGTH_SHORT).show()
-            }
+            launchCameraSafely()
         } else {
-            Toast.makeText(context, "Vui lòng cấp quyền máy ảnh để chụp ảnh hóa đơn".t(), Toast.LENGTH_LONG).show()
+            showCameraDeniedDialog = true
         }
     }
 
     val startCamera = {
-        if (androidx.core.content.ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            try {
-                val tempFile = File(context.cacheDir, "invoice_cam_${System.currentTimeMillis()}.jpg")
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", tempFile)
-                cameraTempUri = uri
-                cameraLauncher.launch(uri)
-            } catch (e: Exception) {
-                e.printStackTrace()
-                Toast.makeText(context, "Lỗi máy ảnh: " + e.localizedMessage, Toast.LENGTH_SHORT).show()
-            }
+        if (RuntimePermissionHelper.hasCameraPermission(context)) {
+            launchCameraSafely()
+        } else if (RuntimePermissionHelper.shouldShowRationale(context, Manifest.permission.CAMERA)) {
+            showCameraRationaleDialog = true
         } else {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            try {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            } catch (_: Exception) {
+                showCameraDeniedDialog = true
+            }
         }
     }
 
@@ -13231,6 +13473,34 @@ fun OriginalInvoiceTopBarAction(
                     Text("Hủy".t())
                 }
             }
+        )
+    }
+
+    if (showCameraRationaleDialog) {
+        PermissionRationaleDialog(
+            title = "Cần quyền máy ảnh".t(),
+            message = "Ứng dụng cần quyền máy ảnh để chụp ảnh hóa đơn gốc và lưu kèm vào đơn nhập hàng.".t(),
+            onConfirm = {
+                showCameraRationaleDialog = false
+                try {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                } catch (_: Exception) {
+                    showCameraDeniedDialog = true
+                }
+            },
+            onDismiss = { showCameraRationaleDialog = false }
+        )
+    }
+
+    if (showCameraDeniedDialog) {
+        PermissionDeniedSettingsDialog(
+            title = "Quyền máy ảnh bị từ chối".t(),
+            message = "Bạn đã từ chối quyền máy ảnh nên chưa thể chụp ảnh hóa đơn. Bạn vẫn có thể chọn ảnh từ thư viện hoặc mở Cài đặt để cấp quyền máy ảnh.".t(),
+            onOpenSettings = {
+                showCameraDeniedDialog = false
+                RuntimePermissionHelper.openAppSettings(context)
+            },
+            onDismiss = { showCameraDeniedDialog = false }
         )
     }
 }

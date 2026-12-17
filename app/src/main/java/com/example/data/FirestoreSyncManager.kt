@@ -532,7 +532,7 @@ class FirestoreSyncManager(
     suspend fun pullAllDataFromCloud(userId: String) = withContext(Dispatchers.IO) {
         try {
             val userDoc = firestore.collection("users").document(userId)
-            val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+            val prefs = SecurePrefsHelper.getAppPrefs(context)
 
             // 1. Settings (storeName, financial adjustments, theme, language, etc.)
             try {
@@ -867,7 +867,7 @@ class FirestoreSyncManager(
     private suspend fun migrateLocalDataToCloud(userId: String) = withContext(Dispatchers.IO) {
         try {
             val userDoc = firestore.collection("users").document(userId)
-            val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+            val prefs = SecurePrefsHelper.getAppPrefs(context)
 
             // 1. Categories migration
             val localCats = db.categoryDao().getAllCategoriesList()
@@ -1068,7 +1068,7 @@ class FirestoreSyncManager(
         markSyncOperationStart("Đang đồng bộ toàn bộ dữ liệu lên đám mây...")
         try {
             val userDoc = firestore.collection("users").document(userId)
-            val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+            val prefs = SecurePrefsHelper.getAppPrefs(context)
 
             notifyProgress(0.05f, "Đang kết nối tài khoản đám mây...")
 
@@ -1383,7 +1383,7 @@ class FirestoreSyncManager(
                     val invoices = mutableListOf<Invoice>()
                     val invoiceItems = mutableListOf<InvoiceItem>()
 
-                    val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+                    val prefs = SecurePrefsHelper.getAppPrefs(context)
                     val editor = prefs.edit()
                     prefs.all.keys.filter { it.startsWith("invoice_") }.forEach { editor.remove(it) }
 
@@ -1473,7 +1473,7 @@ class FirestoreSyncManager(
                 scope.launch(Dispatchers.IO) {
                     val orders = mutableListOf<ImportOrder>()
                     val orderItems = mutableListOf<ImportOrderItem>()
-                    val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+                    val prefs = SecurePrefsHelper.getAppPrefs(context)
                     val ordEditor = prefs.edit()
                     prefs.all.keys.filter { it.startsWith("import_order_") }.forEach { ordEditor.remove(it) }
 
@@ -1555,7 +1555,7 @@ class FirestoreSyncManager(
                 val isGridView = snapshot.getBoolean("isGridView")
                 val currentLanguage = snapshot.getString("currentLanguage")
 
-                val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+                val prefs = SecurePrefsHelper.getAppPrefs(context)
                 val editor = prefs.edit()
                 if (!cloudStoreName.isNullOrBlank()) {
                     editor.putString("saved_store_name", cloudStoreName)
@@ -1578,7 +1578,7 @@ class FirestoreSyncManager(
 
                 onSettingsUpdated?.invoke(cloudStoreName, isDarkMode, isGridView, currentLanguage, manualCash, manualAccount)
             } else if (snapshot != null && !snapshot.exists()) {
-                val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+                val prefs = SecurePrefsHelper.getAppPrefs(context)
                 val zeroEditor = prefs.edit()
                 MoneySourcePrefs.putExactDouble(zeroEditor, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
                 MoneySourcePrefs.putExactDouble(zeroEditor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
@@ -1741,7 +1741,7 @@ class FirestoreSyncManager(
         markSyncOperationStart()
         scope.launch {
             try {
-                val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+                val prefs = SecurePrefsHelper.getAppPrefs(context)
                 val paymentMethod = prefs.getString("invoice_payment_method_${invoice.id}", "TM") ?: "TM"
                 val isDebt = MoneySourcePrefs.getSafeBoolean(prefs, "invoice_debt_${invoice.id}", false)
                 val debtTime = MoneySourcePrefs.getSafeLong(prefs, "invoice_debt_time_${invoice.id}", 0L)
@@ -1834,7 +1834,7 @@ class FirestoreSyncManager(
         markSyncOperationStart("Đang đồng bộ đơn nhập hàng...")
         scope.launch {
             try {
-                val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+                val prefs = SecurePrefsHelper.getAppPrefs(context)
                 val cashPaid = MoneySourcePrefs.getExactDouble(prefs, "import_order_cash_paid_${order.id}", 0.0)
                 val transferPaid = MoneySourcePrefs.getExactDouble(prefs, "import_order_transfer_paid_${order.id}", 0.0)
                 val cloudInvoiceImage = uploadOriginalImageToCloud(context, uid, order.invoiceImageUri, "invoice_${order.id}")

@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -60,13 +61,41 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.res.stringResource
 import coil.compose.AsyncImage
+import com.example.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+
+const val PRIVACY_POLICY_URL = "https://sites.google.com/view/proodos-chnhschbomt/trang-ch%E1%BB%A7"
+
+fun getPrivacyPolicyUrl(context: Context): String {
+    return try {
+        context.getString(R.string.privacy_policy_url).takeIf { it.isNotBlank() } ?: PRIVACY_POLICY_URL
+    } catch (_: Exception) {
+        PRIVACY_POLICY_URL
+    }
+}
+
+fun openPrivacyPolicy(context: Context, urlOverride: String? = null) {
+    try {
+        val targetUrl = urlOverride?.takeIf { it.isNotBlank() } ?: getPrivacyPolicyUrl(context)
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(
+            context,
+            "Không thể mở trình duyệt để xem chính sách quyền riêng tư".t(),
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+}
 
 data class CroppedAvatarResult(
     val bitmap: Bitmap,
@@ -1073,6 +1102,66 @@ fun AccountSettingsScreen(
                             )
                         }
                     }
+                }
+            }
+
+            // 3.5. MỤC CHÍNH SÁCH QUYỀN RIÊNG TƯ
+            val privacyPolicyUrl = stringResource(R.string.privacy_policy_url)
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { openPrivacyPolicy(context, privacyPolicyUrl) }
+                    .testTag("account_privacy_policy_section")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.PrivacyTip,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Chính sách quyền riêng tư".t(),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Xem điều khoản bảo mật & quyền riêng tư trực tuyến".t(),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Icon(
+                        imageVector = Icons.Default.OpenInNew,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
 

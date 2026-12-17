@@ -629,6 +629,15 @@ fun ForgotPasswordFlow(
                                                 newPassword = newPassword
                                             )
 
+                                            if (signOutOtherDevices) {
+                                                AccountAuthManager.clearAndRevokeRestoreCredential(
+                                                    context = context,
+                                                    syncManager = viewModel.syncManager,
+                                                    userId = updated.userId,
+                                                    revokeAllForUser = true
+                                                )
+                                            }
+
                                             // Sao lưu dữ liệu khách trên máy trước khi đăng nhập tự động
                                             viewModel.prepareLoginForExistingAccount(context)
 

@@ -34,7 +34,7 @@ object GuestBackupManager {
 
     suspend fun saveGuestBackup(context: Context, db: AppDatabase): Boolean {
         return try {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val prefs = SecurePrefsHelper.getAppPrefs(context)
             val currentStoreName = prefs.getString("saved_store_name", "") ?: ""
 
             val cats = db.categoryDao().getAllCategoriesList()
@@ -212,7 +212,7 @@ object GuestBackupManager {
         return try {
             val content = file.readText()
             val rootJson = JSONObject(content)
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val prefs = SecurePrefsHelper.getAppPrefs(context)
             val editor = prefs.edit()
 
             // Remove stale invoice & import order financial keys before restoring
@@ -398,7 +398,7 @@ object GuestBackupManager {
                     f.delete()
                 }
             }
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val prefs = SecurePrefsHelper.getAppPrefs(context)
             prefs.edit()
                 .remove(BACKUP_FLAG_KEY)
                 .remove(GUEST_SAVED_STORE_NAME_KEY)

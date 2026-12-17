@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.example.data.FirestoreSyncManager
 import com.example.data.MoneySourcePrefs
+import com.example.data.SecurePrefsHelper
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.Firebase
@@ -80,7 +81,7 @@ object AccountAuthManager {
     }
 
     fun saveAccountLocally(context: Context, account: RegisteredAccount) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = SecurePrefsHelper.getAccountPrefs(context)
         val json = JSONObject().apply {
             put("email", account.email)
             put("storeName", account.storeName)
@@ -121,7 +122,7 @@ object AccountAuthManager {
     }
 
     fun getLastRegisteredIdentifier(context: Context): String {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = SecurePrefsHelper.getAccountPrefs(context)
         val email = prefs.getString("last_registered_email", null)
         if (!email.isNullOrBlank()) return email
         val store = prefs.getString("last_registered_store_name", null)
@@ -132,7 +133,7 @@ object AccountAuthManager {
     }
 
     fun getAllLocalAccounts(context: Context): List<RegisteredAccount> {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = SecurePrefsHelper.getAccountPrefs(context)
         val list = mutableListOf<RegisteredAccount>()
         val seenEmails = mutableSetOf<String>()
 
@@ -164,7 +165,7 @@ object AccountAuthManager {
     }
 
     fun getLocalAccountByUserId(context: Context, userId: String): RegisteredAccount? {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = SecurePrefsHelper.getAccountPrefs(context)
         val jsonStr = prefs.getString("uid_$userId", null) ?: return null
         return try {
             val json = JSONObject(jsonStr)
@@ -192,7 +193,7 @@ object AccountAuthManager {
         if (clean.isBlank()) return null
         val cleanPrefix = clean.substringBefore("@")
         val cleanUnaccented = removeVietnameseDiacritics(clean)
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = SecurePrefsHelper.getAccountPrefs(context)
 
         // 1. Thử lấy trực tiếp theo các khóa đã lập chỉ mục
         val directKeys = listOf(
@@ -269,7 +270,7 @@ object AccountAuthManager {
     }
 
     fun saveActiveAccount(context: Context, account: RegisteredAccount?) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = SecurePrefsHelper.getAccountPrefs(context)
         if (account == null) {
             prefs.edit().remove("current_active_account_email").commit()
         } else {
@@ -281,7 +282,7 @@ object AccountAuthManager {
     }
 
     fun getActiveAccount(context: Context): RegisteredAccount? {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = SecurePrefsHelper.getAccountPrefs(context)
         val email = prefs.getString("current_active_account_email", null)
             ?: prefs.getString("last_registered_email", null)
             ?: return null
@@ -674,7 +675,7 @@ object AccountAuthManager {
 
         // 1. Xóa sạch dữ liệu nguồn tiền và cài đặt cục bộ ngay lập tức để tránh rò rỉ sang phiên sau
         try {
-            val proodosPrefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+            val proodosPrefs = SecurePrefsHelper.getAppPrefs(context)
             val editor = proodosPrefs.edit()
             MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
             MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
@@ -710,7 +711,8 @@ object AccountAuthManager {
                         "customers",
                         "suppliers",
                         "transactions",
-                        "reports"
+                        "reports",
+                        "restore_credentials"
                     )
 
                     val deleteJobs = mutableListOf<Deferred<Any?>>()
@@ -796,14 +798,202 @@ object AccountAuthManager {
             }
         }
 
-        // 3. Xóa sạch preferences tài khoản
+        // 3. Xóa sạch preferences tài khoản và xóa Restore Credential khỏi Credential Manager
         try {
-            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit().clear().commit()
+            SecurePrefsHelper.clearAccountPrefs(context)
         } catch (e: Exception) {
             Log.e(TAG, "Error clearing local account prefs", e)
         }
+        try {
+            AuthManager.clearRestoreCredential(context)
+        } catch (e: Exception) {
+            Log.w(TAG, "Error clearing restore credential on account deletion: ${e.message}")
+        }
 
         success
+    }
+
+    // =========================================================================
+    // Restore Credentials Lifecycle Integration (Sign-In, Silent Restore, Clear)
+    // =========================================================================
+
+    private fun sanitizeRestoreDocId(credentialId: String): String {
+        val cleaned = credentialId.replace("/", "_").replace(".", "_").trim()
+        return if (cleaned.length <= 120) cleaned else hashPassword(cleaned, "restore_cred_id").take(48)
+    }
+
+    /**
+     * Creates a Restore Credential after successful sign-in/registration and registers its
+     * credential metadata in Firestore under users/{userId}/restore_credentials/{credId}.
+     * Skips redundantly if a marker already exists in noBackupFilesDir for this userId.
+     */
+    suspend fun createAndRegisterRestoreCredential(
+        context: Context,
+        syncManager: FirestoreSyncManager?,
+        account: RegisteredAccount,
+        forceRecreate: Boolean = false
+    ): Boolean {
+        val userId = account.userId.trim()
+        if (userId.isBlank()) return false
+        if (!forceRecreate && AuthManager.hasSyncedRestoreCredential(context, userId)) {
+            return true
+        }
+
+        val created = AuthManager.createRestoreCredential(
+            context = context,
+            userId = userId,
+            userName = account.email.lowercase().trim(),
+            displayName = account.storeName.ifBlank { account.email.substringBefore("@") }
+        ) ?: return false
+
+        if (syncManager != null) {
+            try {
+                val docId = sanitizeRestoreDocId(created.credentialId)
+                val record = hashMapOf<String, Any>(
+                    "credentialId" to created.credentialId,
+                    "userId" to userId,
+                    "email" to account.email.lowercase().trim(),
+                    "credentialType" to "restore_credential",
+                    "isCloudBackedUp" to created.isCloudBackedUp,
+                    "active" to true,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "lastUsedAt" to FieldValue.serverTimestamp()
+                )
+                if (!created.publicKeySpki.isNullOrBlank()) {
+                    record["publicKeySpki"] = created.publicKeySpki
+                }
+                withTimeoutOrNull(3000L) {
+                    syncManager.firestore.collection("users").document(userId)
+                        .collection("restore_credentials").document(docId)
+                        .set(record, SetOptions.merge()).await()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not sync restore credential record to Firestore: ${e.message}")
+            }
+        }
+        return true
+    }
+
+    /**
+     * Silently attempts to restore the user's session on first launch on a new device using
+     * GetRestoreCredentialOption. Verifies the assertion challenge, active status in Firestore,
+     * and ECDSA signature (when stored publicKeySpki is present). Returns null silently if no
+     * restore key exists or the device does not support Restore Credentials.
+     */
+    suspend fun attemptSilentRestoreSession(
+        context: Context,
+        syncManager: FirestoreSyncManager
+    ): RegisteredAccount? {
+        // Only attempt silent restoration when there is no existing local or Firebase session
+        if (getActiveAccount(context) != null || Firebase.auth.currentUser != null) {
+            return null
+        }
+
+        val assertion = AuthManager.getRestoreCredential(context) ?: return null
+        val userId = assertion.userId
+        val docId = sanitizeRestoreDocId(assertion.credentialId)
+
+        return try {
+            val credDocRef = syncManager.firestore.collection("users").document(userId)
+                .collection("restore_credentials").document(docId)
+            val credDoc = withTimeoutOrNull(3000L) {
+                try { credDocRef.get().await() } catch (_: Exception) { null }
+            }
+
+            if (credDoc == null || !credDoc.exists()) {
+                Log.i(TAG, "Restore credential not verified in Firestore; skipping silent restore")
+                return null
+            }
+
+            val isActive = credDoc.getBoolean("active") ?: false
+            if (!isActive) {
+                Log.i(TAG, "Restore credential has been revoked; clearing local key")
+                AuthManager.clearRestoreCredential(context)
+                return null
+            }
+            val storedPublicKeySpki = credDoc.getString("publicKeySpki")
+            if (!storedPublicKeySpki.isNullOrBlank()) {
+                val validSig = AuthManager.verifyRestoreSignature(
+                    publicKeySpkiBase64Url = storedPublicKeySpki,
+                    authenticatorDataBase64Url = assertion.authenticatorDataBase64Url,
+                    clientDataJsonBase64Url = assertion.clientDataJsonBase64Url,
+                    signatureBase64Url = assertion.signatureBase64Url
+                )
+                if (!validSig) {
+                    Log.w(TAG, "Restore credential signature verification failed; aborting silent restore")
+                    return null
+                }
+            }
+            try {
+                withTimeoutOrNull(2000L) {
+                    credDocRef.set(
+                        mapOf("lastUsedAt" to FieldValue.serverTimestamp()),
+                        SetOptions.merge()
+                    ).await()
+                }
+            } catch (_: Exception) {}
+
+            val restoredAccount = fetchAccountFromFirestore(syncManager, userId)
+            if (restoredAccount != null) {
+                saveAccountLocally(context, restoredAccount)
+                saveActiveAccount(context, restoredAccount)
+                AuthManager.saveRestoreCredentialMarker(context, restoredAccount.userId, assertion.credentialId)
+                Log.i(TAG, "Silently restored session for userId=$userId via Restore Credentials")
+                restoredAccount
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Silent restore session skipped safely: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Clears the local Restore Credential via ClearCredentialStateRequest and optionally
+     * deactivates the corresponding credential record(s) in Firestore.
+     */
+    suspend fun clearAndRevokeRestoreCredential(
+        context: Context,
+        syncManager: FirestoreSyncManager?,
+        userId: String? = null,
+        revokeAllForUser: Boolean = false
+    ) {
+        val localCredId = AuthManager.getSyncedRestoreCredentialId(context)
+        AuthManager.clearRestoreCredential(context)
+
+        if (syncManager != null && !userId.isNullOrBlank()) {
+            try {
+                val colRef = syncManager.firestore.collection("users").document(userId)
+                    .collection("restore_credentials")
+                withTimeoutOrNull(2500L) {
+                    if (revokeAllForUser) {
+                        val snap = colRef.get().await()
+                        snap.documents.forEach { doc ->
+                            try {
+                                doc.reference.set(
+                                    mapOf(
+                                        "active" to false,
+                                        "revokedAt" to FieldValue.serverTimestamp()
+                                    ),
+                                    SetOptions.merge()
+                                ).await()
+                            } catch (_: Exception) {}
+                        }
+                    } else if (!localCredId.isNullOrBlank()) {
+                        val docId = sanitizeRestoreDocId(localCredId)
+                        colRef.document(docId).set(
+                            mapOf(
+                                "active" to false,
+                                "revokedAt" to FieldValue.serverTimestamp()
+                            ),
+                            SetOptions.merge()
+                        ).await()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not revoke restore credential record in Firestore: ${e.message}")
+            }
+        }
     }
 }

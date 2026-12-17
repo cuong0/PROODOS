@@ -68,6 +68,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _currentFirebaseUser = MutableStateFlow<com.google.firebase.auth.FirebaseUser?>(com.google.firebase.Firebase.auth.currentUser)
     val currentFirebaseUser: StateFlow<com.google.firebase.auth.FirebaseUser?> = _currentFirebaseUser.asStateFlow()
 
+    private val hasAttemptedStartupRestore = java.util.concurrent.atomic.AtomicBoolean(false)
+
     fun setLoggedInAccount(account: RegisteredAccount?, shouldMigrate: Boolean = true) {
         _currentAppAccount.value = account
         AccountAuthManager.saveActiveAccount(getApplication(), account)
@@ -88,9 +90,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else if (account.userId.isNotBlank()) {
                 syncManager.startSync(account.userId, shouldMigrateLocalData = shouldMigrate)
             }
+            // Tạo Restore Credential âm thầm để tự động khôi phục phiên khi chuyển sang thiết bị mới
+            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    AccountAuthManager.createAndRegisterRestoreCredential(
+                        context = getApplication(),
+                        syncManager = syncManager,
+                        account = account
+                    )
+                } catch (e: Exception) {
+                    Log.w("MainViewModel", "Restore credential registration skipped: ${e.message}")
+                }
+            }
         } else {
             _currentUserProfile.value = null
             syncUserProfile(null, shouldMigrate)
+        }
+    }
+
+    /**
+     * Runs once on launcher Activity.onCreate():
+     * - If the user is already signed in (e.g., upgrading to this version), ensures a Restore Credential exists.
+     * - If no session exists (fresh install / new device), silently tries GetRestoreCredentialOption
+     *   and safely ignores devices where Restore Credentials are unavailable or absent.
+     */
+    fun attemptSilentRestoreOnStartup(context: Context) {
+        if (!hasAttemptedStartupRestore.compareAndSet(false, true)) return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val existingAccount = _currentAppAccount.value ?: AccountAuthManager.getActiveAccount(context)
+                if (existingAccount != null) {
+                    AccountAuthManager.createAndRegisterRestoreCredential(
+                        context = context,
+                        syncManager = syncManager,
+                        account = existingAccount
+                    )
+                    return@launch
+                }
+
+                val restoredAccount = AccountAuthManager.attemptSilentRestoreSession(
+                    context = context,
+                    syncManager = syncManager
+                )
+                if (restoredAccount != null) {
+                    withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        // Avoid overwriting if user already signed in manually during the async lookup
+                        if (_currentAppAccount.value == null) {
+                            setLoggedInAccount(restoredAccount, shouldMigrate = false)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.i("MainViewModel", "Startup silent restore skipped safely: ${e.message}")
+            }
         }
     }
 
@@ -141,7 +193,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         manualCashAdjustment.value = 0.0
         manualAccountAdjustment.value = 0.0
         try {
-            val p = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+            val p = SecurePrefsHelper.getAppPrefs(context)
             val editor = p.edit()
             MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_CASH, 0.0)
             MoneySourcePrefs.putExactDouble(editor, MoneySourcePrefs.KEY_MANUAL_ACCOUNT, 0.0)
@@ -208,10 +260,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 // 4. Xóa sạch toàn bộ cấu hình, cài đặt (settings), tiền điều chỉnh, thông tin cửa hàng...
                 try {
-                    val p = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
-                    p.edit().clear().commit()
-                    val accPrefs = context.getSharedPreferences("registered_user_accounts", Context.MODE_PRIVATE)
-                    accPrefs.edit().clear().commit()
+                    SecurePrefsHelper.clearAppPrefs(context)
+                    SecurePrefsHelper.clearAccountPrefs(context)
                 } catch (e: Exception) {
                     Log.e("MainViewModel", "Error clearing preferences", e)
                 }
@@ -268,7 +318,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun prepareLoginForExistingAccount(context: Context): Boolean = withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val p = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+        val p = SecurePrefsHelper.getAppPrefs(context)
         p.edit().putBoolean("has_merged_guest_backup_in_session", false).apply()
         val isCurrentlyLoggedIn = _currentAppAccount.value != null
         var hasBackedUp = false
@@ -286,7 +336,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun prepareForNewAccountRegistration(context: Context, userId: String) = withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val p = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+        val p = SecurePrefsHelper.getAppPrefs(context)
         val hasLocal = GuestBackupManager.hasLocalData(db)
         if (!hasLocal) {
             withContext(kotlinx.coroutines.Dispatchers.Main) {
@@ -312,7 +362,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearGuestBackupOnNewAccountRegistered(context: Context) {
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val p = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+            val p = SecurePrefsHelper.getAppPrefs(context)
             if (!GuestBackupManager.hasGuestBackup(context) && GuestBackupManager.hasLocalData(db)) {
                 GuestBackupManager.saveGuestBackup(context, db)
             }
@@ -341,7 +391,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var addedInvoiceCount = 0
                 var addedImportOrderCount = 0
 
-                val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+                val prefs = SecurePrefsHelper.getAppPrefs(context)
                 val editor = prefs.edit()
                 val alreadyMergedInSession = prefs.getBoolean("has_merged_guest_backup_in_session", false)
 
@@ -575,11 +625,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             try {
-                // 1. Dừng đồng bộ và hủy phiên làm việc
+                val signingOutUserId = _currentAppAccount.value?.userId
+                    ?: AccountAuthManager.getActiveAccount(context)?.userId
+
+                // 1. Dừng đồng bộ, thu hồi khóa khôi phục và hủy phiên làm việc
                 syncManager.stopSync()
+                AccountAuthManager.clearAndRevokeRestoreCredential(
+                    context = context,
+                    syncManager = syncManager,
+                    userId = signingOutUserId
+                )
                 setLoggedInAccount(null)
                 resetLocalFinancialPrefs(context)
-                val prefs = context.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+                val prefs = SecurePrefsHelper.getAppPrefs(context)
                 prefs.edit().putBoolean("has_merged_guest_backup_in_session", false).apply()
 
                 // 2. Xóa dữ liệu của tài khoản vừa đăng xuất khỏi máy và khôi phục lại dữ liệu có sẵn trên máy trước khi đăng nhập
@@ -604,7 +662,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     setStoreName("")
                 }
 
-                // 3. Đăng xuất khỏi Firebase Auth & Credential Manager
+                // 3. Đăng xuất khỏi Firebase Auth & Credential Manager (xóa trạng thái và Restore Credential)
                 AuthManager.signOut(
                     context = context,
                     credentialManager = credentialManager,
@@ -669,7 +727,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return listScrollPositions[key] ?: Pair(0, 0)
     }
 
-    private val prefs = application.getSharedPreferences("proodos_prefs", Context.MODE_PRIVATE)
+    private val prefs = SecurePrefsHelper.getAppPrefs(application)
 
     // Database UI States
     val products = repository.allProducts.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -1264,7 +1322,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 customerPhone = customerPhone,
                 cartItems = cartItems
             )
-            val prefs = getApplication<android.app.Application>().getSharedPreferences("proodos_prefs", android.content.Context.MODE_PRIVATE)
+            val prefs = SecurePrefsHelper.getAppPrefs(getApplication<android.app.Application>())
             prefs.edit().putString("invoice_payment_method_$invoiceId", paymentMethod).commit()
 
             repository.allInvoicesWithItems.first().find { it.invoice.id == invoiceId.toInt() }?.let { invWithItems ->
@@ -1966,6 +2024,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .setOnlyAlertOnce(true)
                 .setContentIntent(pendingIntent)
 
+            fun postBackupNotificationSafely() {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        appContext,
+                        android.Manifest.permission.POST_NOTIFICATIONS
+                    ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) {
+                    return
+                }
+                try {
+                    notificationManager.notify(notificationId, builder.build())
+                } catch (se: SecurityException) {
+                    Log.w("MainViewModel", "Notification permission denied during backup: ${se.message}")
+                } catch (e: Exception) {
+                    Log.w("MainViewModel", "Unable to post backup notification: ${e.message}")
+                }
+            }
+
             try {
                 withContext(kotlinx.coroutines.Dispatchers.Main) {
                     backupProgress.value = 0f
@@ -2138,9 +2214,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     builder.setContentTitle("Đang sao lưu dữ liệu... ($percent%)")
                            .setContentText("$percent% - $msg")
                            .setProgress(100, percent, false)
-                    if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU || androidx.core.content.ContextCompat.checkSelfPermission(appContext, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                        notificationManager.notify(notificationId, builder.build())
-                    }
+                    postBackupNotificationSafely()
 
                     withContext(kotlinx.coroutines.Dispatchers.Main) {
                         backupProgress.value = progress.coerceIn(0f, 1f)
@@ -2364,9 +2438,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                        .setProgress(0, 0, false)
                        .setOngoing(false)
                        .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU || androidx.core.content.ContextCompat.checkSelfPermission(appContext, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    notificationManager.notify(notificationId, builder.build())
-                }
+                postBackupNotificationSafely()
 
                 kotlinx.coroutines.delay(150)
 
@@ -2398,9 +2470,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                        .setProgress(0, 0, false)
                        .setOngoing(false)
                        .setSmallIcon(android.R.drawable.stat_notify_error)
-                if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU || androidx.core.content.ContextCompat.checkSelfPermission(appContext, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    notificationManager.notify(notificationId, builder.build())
-                }
+                postBackupNotificationSafely()
 
                 withContext(kotlinx.coroutines.Dispatchers.Main) {
                     onResult(false, "Lỗi sao lưu: ${e.localizedMessage ?: "Không đủ bộ nhớ hoặc lỗi không xác định"}")
